@@ -3,7 +3,7 @@
 Watch GitLab pipelines across projects from one terminal. Open a release tag, follow a trigger into another project and read the job log.
 You do not need a local copy of the repository.
 
-![Invocra demo showing project pipelines, branch selection, log search and a simulated job retry](assets/ci-workflow.gif)
+![Open a release tag, trace the build and test pipelines, then review a manual deploy job](assets/ci-workflow.gif)
 
 ```bash
 brew install dsszs3333/tap/invocra
@@ -13,6 +13,9 @@ invocra --demo
 [Installation](#installation) · [Quick start](#quick-start) · [Hotkeys](#hotkeys) · [Local MCP server](#local-mcp-server) · [Changelog](CHANGELOG.md)
 
 ## Demo
+
+The recording follows tag `v2.4.0` across three projects on a mock GitLab server.
+Press `T` to select a tag, then `Enter` to open its pipeline. Press `C` to see the chain.
 
 Use `invocra --demo` without a GitLab account. Select a failed job and press `Enter` to open its log.
 Press `/` to find an error. In the pipeline pane, press `R` to simulate a retry.
@@ -326,6 +329,11 @@ For startup diagnostics, use `invocra mcp --timings`. Timing data goes to standa
 up to 65536 with `max_bytes`.
 
 ### Checking a release
+
+![An MCP client checks two builds and requests deploy_prod. The operator reviews the job and types yes in a separate terminal.](assets/mcp-approval.gif)
+
+The top pane summarizes responses from Invocra on a mock GitLab server.
+The terminal below shows `invocra approve`. The job enters the queue only after the operator types `yes`.
 
 Run `invocra release detect` in a terminal to preview a rule.
 Select a configured instance and project, or specify both on the command line.
