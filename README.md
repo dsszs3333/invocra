@@ -10,7 +10,7 @@ brew install dsszs3333/tap/invocra
 invocra --demo
 ```
 
-[Installation](#installation) · [Quick start](#quick-start) · [Hotkeys](#hotkeys) · [Local MCP server](#local-mcp-server) · [Changelog](CHANGELOG.md)
+[Installation](#installation) · [Quick start](#quick-start) · [Hotkeys](#hotkeys) · [Local MCP server](#local-mcp-server) · [Agent skill](#agent-skill) · [Changelog](CHANGELOG.md)
 
 ## Demo
 
@@ -326,7 +326,23 @@ For startup diagnostics, use `invocra mcp --timings`. Timing data goes to standa
   Follow `next_page` until null. `get_tag_pipeline` checks the current tag commit.
 - `get_job_log` removes ANSI escapes and GitLab Runner section markers while
   retaining command output. It returns the last 8192 bytes by default,
-up to 65536 with `max_bytes`.
+  up to 65536 with `max_bytes`.
+
+### Agent skill
+
+The [Invocra skill](skills/invocra/SKILL.md) helps an agent diagnose CI failures, assess releases and request jobs through MCP.
+Connect the MCP server first. The skill does not change server permissions.
+
+From your project directory, install the skill with the Skills CLI.
+
+```bash
+npx skills add dsszs3333/invocra --skill invocra
+```
+
+For a user-wide installation, add `--global`. In Codex, try this request with your project and tag.
+
+> Use $invocra to see whether acme/deploy v2.4.0 is ready for production.
+> Show the build results and any manual jobs. Do not start a job.
 
 ### Checking a release
 
