@@ -21,8 +21,7 @@ If you need more results, pass `next_page` as `page`. Stop at null.
   Success for `app_prod` does not prove that `deploy_prod` succeeded.
   If `deployment_error` is present, state the limitation. A missing record alone proves neither failure nor success.
 - For `unknown`, report candidates or missing jobs. Never guess a production target from a name.
-  For missing rules, suggest `invocra release detect` in a terminal.
-  The operator reviews the proposed names and environment before saving. Restart MCP after configuration changes.
+  If rules are missing, refer the operator to the [release configuration guide](https://github.com/dsszs3333/invocra#checking-a-release).
 
 ## Before a deployment request
 

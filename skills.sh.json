@@ -1,0 +1,10 @@
+{
+  "$schema": "https://skills.sh/schemas/skills.sh.schema.json",
+  "groupings": [
+    {
+      "title": "GitLab CI/CD",
+      "description": "Use Invocra MCP to find failed jobs, trace pipelines across projects and check whether a release is ready.",
+      "skills": ["invocra"]
+    }
+  ]
+}

@@ -1,4 +1,4 @@
 interface:
   display_name: "Invocra"
   short_description: "Inspect GitLab pipelines and releases with Invocra MCP"
-  default_prompt: "Use $invocra to find the cause of the last failed GitLab pipeline."
+  default_prompt: "Use $invocra to inspect a GitLab pipeline. Ask me for the project and pipeline number."
