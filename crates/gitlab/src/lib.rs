@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::instrument;
 
+mod chain;
+pub use chain::{PipelineChain, PipelineLink};
 mod demo;
 mod http;
 mod rate_limit;
@@ -266,11 +268,25 @@ impl GitLabClient {
         ref_: Option<&str>,
         per_page: u32,
     ) -> Result<Vec<Pipeline>> {
-        let ref_query = ref_.map_or_else(String::new, |ref_| {
-            format!("&ref={}", urlencoding::encode(ref_))
-        });
+        self.list_filtered_pipelines(project_id, ref_, None, per_page).await
+    }
+
+    /// Lists recent pipelines matching an optional ref and commit SHA.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GitLab cannot return a valid list.
+    pub async fn list_filtered_pipelines(
+        &self, project_id: u64, ref_: Option<&str>, sha: Option<&str>, per_page: u32,
+    ) -> Result<Vec<Pipeline>> {
+        let mut filters = String::new();
+        for (key, value) in [("ref", ref_), ("sha", sha)] {
+            if let Some(value) = value {
+                filters.push_str(&format!("&{key}={}", urlencoding::encode(value)));
+            }
+        }
         self.get_json(&format!(
-            "/api/v4/projects/{project_id}/pipelines?per_page={per_page}&order_by=id&sort=desc{ref_query}"
+            "/api/v4/projects/{project_id}/pipelines?per_page={per_page}&order_by=id&sort=desc{filters}"
         ))
         .await
     }
@@ -301,6 +317,117 @@ impl GitLabClient {
             "/api/v4/projects/{project_id}/repository/tags?per_page=100"
         ))
         .await
+    }
+
+    #[instrument(skip(self))]
+    /// Finds the latest tag pipeline for the commit the tag currently points to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either GitLab request fails or cannot be decoded.
+    pub async fn get_tag_pipeline(&self, project_id: u64, name: &str) -> Result<Option<Pipeline>> {
+        let sha = self.tag_sha(project_id, name).await?;
+        self.pipeline_at_sha(project_id, name, &sha, true).await
+    }
+
+    pub async fn list_tags_page(
+        &self, project_id: u64, search: Option<&str>, limit: u32, page: usize,
+    ) -> Result<(Vec<Tag>, Option<usize>)> {
+        let Backend::Http(client) = &self.backend else { return Err(GitLabError::DemoAction) };
+        let mut path = format!("/api/v4/projects/{project_id}/repository/tags?per_page={limit}");
+        if let Some(term) = search {
+            path.push_str(&format!("&search={}", urlencoding::encode(term)));
+        }
+        client.get_page(&path, page).await
+    }
+
+    pub async fn tag_sha(&self, project_id: u64, name: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct TagRef { commit: Commit }
+        #[derive(Deserialize)]
+        struct Commit { id: String }
+
+        // An annotated tag's target can be the tag object rather than its commit.
+        let tag = urlencoding::encode(name);
+        let current: TagRef = self.get_json(&format!(
+            "/api/v4/projects/{project_id}/repository/tags/{tag}"
+        )).await?;
+        Ok(current.commit.id)
+    }
+
+    pub async fn pipeline_at_sha(
+        &self, project_id: u64, name: &str, sha: &str, tag: bool,
+    ) -> Result<Option<Pipeline>> {
+        let scope = if tag { "tags" } else { "branches" };
+        let reference = urlencoding::encode(name);
+        let pipelines: Vec<Pipeline> = self.get_json(&format!(
+            "/api/v4/projects/{project_id}/pipelines?scope={scope}&ref={reference}&sha={}&per_page=1&order_by=id&sort=desc",
+            urlencoding::encode(sha)
+        )).await?;
+        let matches = |p: &Pipeline| {
+            !sha.is_empty() && p.ref_.as_deref() == Some(name) && p.sha.as_deref() == Some(sha)
+        };
+        let latest = pipelines.into_iter().next().filter(matches);
+        if tag || latest.is_some() {
+            return Ok(latest);
+        }
+
+        // scope=branches can hide historical commits. Unscoped results may include a same-name tag.
+        #[derive(Deserialize)]
+        struct Detail {
+            tag: bool,
+            #[serde(flatten)]
+            pipeline: Pipeline,
+        }
+        let path = format!(
+            "/api/v4/projects/{project_id}/pipelines?ref={reference}&sha={}&per_page=100&order_by=id&sort=desc",
+            urlencoding::encode(sha)
+        );
+        let history: Vec<Pipeline> = self.get_paginated_json(&path).await?;
+        for run in history.into_iter().filter(matches) {
+            let detail: Detail = self.get_json(&format!(
+                "/api/v4/projects/{project_id}/pipelines/{}", run.id
+            )).await?;
+            if !detail.tag && detail.pipeline.id == run.id && matches(&detail.pipeline) {
+                return Ok(Some(detail.pipeline));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn recent_tag_runs(&self, project: u64) -> Result<Vec<Pipeline>> {
+        self.get_json(&format!(
+            "/api/v4/projects/{project}/pipelines?scope=tags&per_page=5&order_by=id&sort=desc"
+        )).await
+    }
+
+    pub async fn recent_deployments(&self, project: u64) -> Result<Vec<DeploymentMatch>> {
+        self.get_json(&format!(
+            "/api/v4/projects/{project}/deployments?order_by=id&sort=desc&per_page=100"
+        )).await
+    }
+
+    /// Lookup is supplementary. Bound the work on projects with long deployment histories.
+    pub async fn matching_deployment(
+        &self, project_id: u64, environment: &str, sha: &str, job_id: u64,
+    ) -> Result<Option<DeploymentMatch>> {
+        let Backend::Http(client) = &self.backend else { return Err(GitLabError::DemoAction) };
+        let path = format!(
+            "/api/v4/projects/{project_id}/deployments?environment={}&order_by=id&sort=desc&per_page=100",
+            urlencoding::encode(environment)
+        );
+        let mut page = 1;
+        for _ in 0..10 {
+            let (rows, next) = client.get_page::<DeploymentMatch>(&path, page).await?;
+            if let Some(row) = rows.into_iter().find(|r| {
+                r.environment_for(job_id, sha) == Some(environment)
+            }) {
+                return Ok(Some(row));
+            }
+            let Some(next) = next else { return Ok(None) };
+            page = next;
+        }
+        Err(GitLabError::Pagination { reason: "deployment lookup exceeded 10 pages" })
     }
 
     #[instrument(skip(self))]
@@ -1112,6 +1239,30 @@ pub struct Deployment {
     pub deployable: Option<Job>,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct DeploymentMatch {
+    id: u64,
+    status: Option<CiStatus>,
+    sha: Option<String>,
+    deployable: Option<DeploymentJob>,
+    environment: Option<DeploymentEnvironment>,
+}
+
+impl DeploymentMatch {
+    pub fn environment_for(&self, job_id: u64, sha: &str) -> Option<&str> {
+        if self.sha.as_deref()? == sha && self.deployable.as_ref()?.id == job_id {
+            return Some(&self.environment.as_ref()?.name);
+        }
+        None
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct DeploymentJob { id: u64 }
+
+#[derive(Deserialize, Serialize)]
+struct DeploymentEnvironment { name: String }
+
 /// Project CI/CD variable returned by GitLab. Values are secrets; never persist them.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ProjectVariable {
@@ -1703,6 +1854,27 @@ mod tests {
         mock.assert_async().await;
         assert_eq!(pipeline.id, 100);
         assert_eq!(pipeline.status, super::CiStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn tag_pipeline_rejects_an_old_commit_even_for_the_same_ref() {
+        let server = httpmock::MockServer::start_async().await;
+        server.mock_async(|when, then| {
+            when.path("/api/v4/projects/7/repository/tags/v1");
+            then.json_body(serde_json::json!({"target":"object", "commit":{"id":"new"}}));
+        }).await;
+        let lookup = server.mock_async(|when, then| {
+            when.path("/api/v4/projects/7/pipelines")
+                .query_param("scope", "tags")
+                .query_param("ref", "v1")
+                .query_param("sha", "new");
+            then.json_body(serde_json::json!([
+                {"id": 8, "status": "success", "ref": "v1", "sha": "old"}
+            ]));
+        }).await;
+        let client = super::GitLabClient::new(server.base_url(), "token", None).expect("client");
+        assert!(client.get_tag_pipeline(7, "v1").await.expect("lookup").is_none());
+        lookup.assert_async().await;
     }
 
     #[tokio::test]

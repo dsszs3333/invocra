@@ -482,6 +482,7 @@ pub(crate) fn spawn_tags_fetch(
     instance: usize,
     client: GitLabClient,
     project_id: u64,
+    generation: u64,
 ) {
     tokio::spawn(async move {
         let result = client
@@ -490,11 +491,29 @@ pub(crate) fn spawn_tags_fetch(
             .map_err(|err| describe_gitlab_error(&err));
         let _ = tx
             .send(AppEvent::TagsLoaded {
+                generation,
                 instance,
                 project_id,
                 result,
             })
             .await;
+    });
+}
+
+pub(crate) fn spawn_tag_pipeline_fetch(
+    tx: mpsc::Sender<AppEvent>,
+    instance: usize,
+    client: GitLabClient,
+    project_id: u64,
+    generation: u64,
+    name: String,
+) {
+    tokio::spawn(async move {
+        let result = client.get_tag_pipeline(project_id, &name).await
+            .map_err(|err| describe_gitlab_error(&err));
+        let _ = tx.send(AppEvent::TagPipelineLoaded {
+            instance, generation, project_id, result,
+        }).await;
     });
 }
 

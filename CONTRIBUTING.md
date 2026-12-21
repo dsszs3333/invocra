@@ -32,6 +32,8 @@ cargo audit --deny warnings
 
 Prepare releases on `develop`. Bump the workspace version and internal dependency
 versions in the crate manifests, then update `Cargo.lock` and run the checks above.
+Add a `## MAJOR.MINOR.PATCH` section to `CHANGELOG.md`. The release workflow
+uses that section for the GitHub Release notes.
 
 Publish only a reviewed, secret-scanned public export to GitHub `main`; never push
 this checkout's internal history to the public repository. A push to public `main`

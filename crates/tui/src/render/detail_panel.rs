@@ -36,7 +36,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
 
     // Per-item stopwatch lives in `state.timer_secs`; history jobs are terminal so they read the
     // server value automatically, no special-casing needed here.
-    let project_id = item.configured.id;
+    let project_id = state.active_pipeline_project_id().unwrap_or(item.configured.id);
 
     // The history view fetches its jobs lazily; reflect its loading/error in the header.
     let view = state.viewed_pipeline_for_selected();
@@ -109,10 +109,15 @@ fn header_lines<'a>(
     state: &AppState,
     project_id: u64,
 ) -> Vec<Line<'a>> {
-    let title = item.project.as_ref().map_or_else(
+    let mut title = item.project.as_ref().map_or_else(
         || item.configured.name.clone(),
         |project| project.name.clone(),
     );
+    let position = state.chain_position();
+    if let Some(index) = position {
+        let project = &state.chains[&item.configured.id][index].project;
+        title = project.rsplit('/').next().unwrap_or(project).to_owned();
+    }
     let pipeline_line = pipeline.map_or_else(
         || Line::from("Pipeline: No pipeline"),
         |pipeline| {
@@ -134,9 +139,11 @@ fn header_lines<'a>(
             ])
         },
     );
+    let ref_label = if is_history { "Ref:" } else { "Branch:" };
     let branch = pipeline
         .and_then(|pipeline| pipeline.ref_.as_deref())
         .or_else(|| {
+            if is_history { return None; }
             item.project
                 .as_ref()
                 .and_then(|project| project.default_branch.as_deref())
@@ -169,13 +176,18 @@ fn header_lines<'a>(
         )),
         pipeline_line,
         Line::from(format!(
-            "Branch:   {branch}   Commit: {commit}   Duration: {duration}"
+            "{ref_label:<10}{branch}   Commit: {commit}   Duration: {duration}"
         )),
         Line::from(format!("Started:  {started}")),
     ];
-    if is_history {
+    if is_history || position.is_some_and(|i| i > 0) {
+        let hint = if position.is_some_and(|i| i > 0) {
+            "Esc parent · C chain"
+        } else {
+            "Esc to return to tracked ref"
+        };
         lines.push(Line::from(Span::styled(
-            "viewing past pipeline — Esc for latest",
+            hint,
             Style::default().fg(Color::DarkGray),
         )));
     }

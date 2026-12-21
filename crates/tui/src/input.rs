@@ -52,6 +52,7 @@ pub(crate) enum Command {
     FetchVariables {
         project_id: u64,
     },
+    FetchChain { project_id: u64, pipeline_id: u64 },
     /// Fetch the recent pipelines for the history overlay.
     FetchPipelines {
         project_id: u64,
@@ -64,6 +65,10 @@ pub(crate) enum Command {
     /// Fetch the project's tags for the tags overlay.
     FetchTags {
         project_id: u64,
+    },
+    FetchTagPipeline {
+        project_id: u64,
+        name: String,
     },
     /// Create a tag on `ref_`; a non-empty `message` makes it annotated.
     CreateTag {
@@ -204,6 +209,9 @@ fn handle_overlay_input(state: &mut AppState, code: KeyCode) -> Vec<Command> {
         return handle_value_window_input(state, code);
     }
 
+    if matches!(state.overlay, Overlay::Chain(_)) {
+        return state.chain_input(code);
+    }
     // Selecting a pipeline writes to `state.viewed_pipeline`, so this handler needs the whole
     // `&mut AppState`, not just the overlay — split it out instead of borrowing `state.overlay`.
     if matches!(state.overlay, Overlay::Pipelines(_)) {
@@ -228,6 +236,7 @@ fn handle_overlay_input(state: &mut AppState, code: KeyCode) -> Vec<Command> {
         // VariableValue is handled earlier via `handle_value_window_input`.
         Overlay::Help
         | Overlay::None
+        | Overlay::Chain(_)
         | Overlay::Pipelines(_)
         | Overlay::Tags(_)
         | Overlay::VariableValue(_)
@@ -261,6 +270,7 @@ fn overlay_wants_close(overlay: &Overlay, code: KeyCode) -> bool {
         }
         // The value window restores the variables overlay on close, so it handles Esc/q itself.
         Overlay::VariableValue(_) | Overlay::None => false,
+        Overlay::Chain(_) => matches!(code, KeyCode::Esc | KeyCode::Char('q' | 'C')),
         Overlay::Pipelines(_) => matches!(code, KeyCode::Esc | KeyCode::Char('q' | 'P')),
         Overlay::Environments(_) => matches!(code, KeyCode::Esc | KeyCode::Char('q' | 'e')),
         // While the create form or detail view is open, Esc/q/typing belong to them, not the overlay.
@@ -299,6 +309,9 @@ fn handle_tags_input(state: &mut AppState, code: KeyCode) -> Vec<Command> {
         return Vec::new();
     };
 
+    if view.loading {
+        return Vec::new();
+    }
     // Detail view: any close key is handled here (Esc/q swallowed by `overlay_wants_close` only in
     // list mode), so just clear it on Esc/q.
     if view.viewing.is_some() {
@@ -309,7 +322,9 @@ fn handle_tags_input(state: &mut AppState, code: KeyCode) -> Vec<Command> {
     }
 
     let Some(form) = &mut view.creating else {
-        // List mode.
+        if !view.tags.is_empty() {
+            view.error = None;
+        }
         match code {
             KeyCode::Char('j') | KeyCode::Down => {
                 step(&mut view.selected, view.tags.len(), true);
@@ -319,6 +334,15 @@ fn handle_tags_input(state: &mut AppState, code: KeyCode) -> Vec<Command> {
             }
             KeyCode::Char('n') => view.creating = Some(CreateTagForm::default()),
             KeyCode::Enter => {
+                if let Some(tag) = view.tags.get(view.selected) {
+                    view.loading = true;
+                    return vec![Command::FetchTagPipeline {
+                        project_id: view.project_id,
+                        name: tag.name.clone(),
+                    }];
+                }
+            }
+            KeyCode::Char('i') => {
                 view.viewing = view.tags.get(view.selected).cloned();
             }
             _ => {}
@@ -372,31 +396,42 @@ fn handle_pipelines_input(state: &mut AppState, code: KeyCode) -> Vec<Command> {
                 return Vec::new();
             };
             let project_id = view.project_id;
-            let pipeline_id = pipeline.id;
-            state.overlay = Overlay::None;
-            state.focus = Focus::Detail;
-            state.selected_job = 0;
-            state.viewed_pipeline.insert(
-                project_id,
-                ViewedPipeline {
-                    details_updated_at: None,
-                    project_id,
-                    bridges: Vec::new(),
-                    pipeline,
-                    jobs: Vec::new(),
-                    loading: true,
-                    error: None,
-                },
-            );
-            return vec![Command::FetchPipelineJobs {
-                project_id,
-                pipeline_project_id: project_id,
-                pipeline_id,
-            }];
+            return vec![view_pipeline(state, project_id, pipeline)];
         }
         _ => {}
     }
     Vec::new()
+}
+
+pub(crate) fn view_pipeline(state: &mut AppState, project_id: u64, pipeline: Pipeline) -> Command {
+    state.chains.remove(&project_id);
+    inspect_pipeline(state, project_id, project_id, pipeline)
+}
+
+pub(crate) fn inspect_pipeline(
+    state: &mut AppState, project_id: u64, pipeline_project_id: u64, pipeline: Pipeline,
+) -> Command {
+    let pipeline_id = pipeline.id;
+    state.overlay = Overlay::None;
+    state.focus = Focus::Detail;
+    state.selected_job = 0;
+    state.viewed_pipeline.insert(
+        project_id,
+        ViewedPipeline {
+            details_updated_at: None,
+            project_id: pipeline_project_id,
+            bridges: Vec::new(),
+            pipeline,
+            jobs: Vec::new(),
+            loading: true,
+            error: None,
+        },
+    );
+    Command::FetchPipelineJobs {
+        project_id,
+        pipeline_project_id,
+        pipeline_id,
+    }
 }
 
 /// Keys the focused log panel consumes: scroll/follow motions, visual-mode entry (`v`) and yank
@@ -764,7 +799,14 @@ fn handle_focus_keys(state: &mut AppState, code: KeyCode) -> Option<Vec<Command>
             }
         }
         KeyCode::Char('_') => state.screen_mode = ScreenMode::Normal,
-        KeyCode::Esc => escape_panel(state),
+        KeyCode::Esc => {
+            if state.focus == Focus::Detail {
+                if let Some(parent) = state.chain_position().and_then(|i| i.checked_sub(1)) {
+                    return Some(state.jump_to_run(parent));
+                }
+            }
+            escape_panel(state);
+        }
         _ => return None,
     }
     Some(Vec::new())
@@ -775,6 +817,9 @@ fn escape_panel(state: &mut AppState) {
     // In the pipeline panel, Esc first drops a history view (back to latest) before it moves
     // focus, so the user isn't forced out of the panel to leave history.
     if state.focus == Focus::Detail && state.clear_viewed_pipeline() {
+        if let Some(id) = state.selected_project_id {
+            state.chains.remove(&id);
+        }
         state.status_message = String::from("Showing latest pipeline");
     } else if state.focus != Focus::Projects {
         state.focus = Focus::Projects;
@@ -845,6 +890,7 @@ fn handle_action_keys(state: &mut AppState, code: KeyCode) -> Option<Vec<Command
         }
         KeyCode::Char('L') => Some(open_job_log(state)),
         KeyCode::Char('v') => Some(open_variables(state)),
+        KeyCode::Char('C') => Some(state.open_chain()),
         KeyCode::Char('P') => Some(open_pipelines(state)),
         KeyCode::Char('e') => Some(open_environments(state)),
         KeyCode::Char('T') => Some(open_tags(state)),
@@ -1313,9 +1359,6 @@ fn request_run_pipeline(state: &mut AppState) {
 /// Inspects the downstream pipeline of the selected bridge row in the detail panel, reusing the
 /// history-view mechanism. The downstream's own bridges load too, so drill-down nests naturally.
 fn open_downstream_pipeline(state: &mut AppState) -> Vec<Command> {
-    let Some(project_id) = state.selected_item().map(|item| item.configured.id) else {
-        return Vec::new();
-    };
     let Some(bridge) = state.selected_bridge_item() else {
         return Vec::new();
     };
@@ -1323,34 +1366,23 @@ fn open_downstream_pipeline(state: &mut AppState) -> Vec<Command> {
         state.status_message = String::from("Downstream pipeline not created yet");
         return Vec::new();
     };
-    state.selected_job = 0;
-    state.viewed_pipeline.insert(
-        project_id,
-        ViewedPipeline {
-            details_updated_at: None,
-            project_id: downstream.project_id,
-            pipeline: Pipeline {
-                id: downstream.id,
-                iid: None,
-                status: downstream.status,
-                ref_: None,
-                web_url: downstream.web_url,
-                duration: None,
-                created_at: None,
-                updated_at: None,
-                sha: None,
-            },
-            jobs: Vec::new(),
-            bridges: Vec::new(),
-            loading: true,
-            error: None,
+    let project = state.items.iter().find(|p| p.configured.id == downstream.project_id)
+        .map_or_else(|| format!("Project {}", downstream.project_id), |p| p.configured.name.clone());
+    state.follow_bridge(gitlab::PipelineLink {
+        project_id: downstream.project_id,
+        project,
+        pipeline: Pipeline {
+            id: downstream.id,
+            iid: None,
+            status: downstream.status,
+            ref_: None,
+            web_url: downstream.web_url,
+            duration: None,
+            created_at: None,
+            updated_at: None,
+            sha: None,
         },
-    );
-    vec![Command::FetchPipelineJobs {
-        project_id,
-        pipeline_project_id: downstream.project_id,
-        pipeline_id: downstream.id,
-    }]
+    })
 }
 
 fn open_job_log(state: &mut AppState) -> Vec<Command> {
@@ -1508,25 +1540,8 @@ fn open_mr_pipeline(state: &mut AppState) -> Vec<Command> {
         state.status_message = String::from("MR head pipeline not loaded (or the MR has none)");
         return Vec::new();
     };
-    state.selected_job = 0;
-    state.focus = Focus::Detail;
-    state.viewed_pipeline.insert(
-        dashboard_project,
-        ViewedPipeline {
-            details_updated_at: None,
-            project_id: mr_project,
-            pipeline: pipeline.clone(),
-            jobs: Vec::new(),
-            bridges: Vec::new(),
-            loading: true,
-            error: None,
-        },
-    );
-    vec![Command::FetchPipelineJobs {
-        project_id: dashboard_project,
-        pipeline_project_id: mr_project,
-        pipeline_id: pipeline.id,
-    }]
+    state.chains.remove(&dashboard_project);
+    vec![inspect_pipeline(state, dashboard_project, mr_project, pipeline)]
 }
 
 /// Opens the environments overlay for the selected project and starts the lazy fetch.
@@ -1577,6 +1592,7 @@ fn open_tags(state: &mut AppState) -> Vec<Command> {
         .selected_branch_item()
         .map(|branch| branch.name.clone())
         .or_else(|| state.effective_ref(project_id));
+    state.tags_generation += 1;
     state.overlay = Overlay::Tags(TagsViewState {
         project_id,
         project_name,
@@ -1703,6 +1719,53 @@ mod tests {
         assert_eq!(view.project_id, 8);
         assert_eq!(view.pipeline.id, 500);
         assert!(view.loading);
+    }
+
+    #[test]
+    fn chain_back_restores_trigger_and_a_sibling_replaces_only_the_tail() {
+        let mut state = state_with_pipeline("success", vec![job(10, "build", "success")]);
+        let trigger = |id| bridge(id, "trigger", Some(gitlab::DownstreamPipeline {
+            id, project_id: id, status: "failed".into(), web_url: None,
+        }));
+        state.items[0].bridges = vec![trigger(2)];
+        state.focus = Focus::Detail;
+        state.selected_job = 1;
+        press(&mut state, KeyCode::Enter);
+        let view = state.viewed_pipeline.get_mut(&1).unwrap();
+        view.bridges = vec![trigger(3), trigger(4)];
+        press(&mut state, KeyCode::Enter);
+        assert_eq!(state.chain_position(), Some(2));
+        press(&mut state, KeyCode::Esc);
+        let view = state.viewed_pipeline.get_mut(&1).unwrap();
+        view.bridges = vec![trigger(4), trigger(3)];
+        state.restore_trigger();
+        assert_eq!(state.selected_bridge_item().unwrap().id, 3);
+        press(&mut state, KeyCode::Char('C'));
+        let Overlay::Chain(view) = &state.overlay else { panic!("chain") };
+        assert_eq!((view.current, view.selected, view.runs.len()), (1, 1, 3));
+        press(&mut state, KeyCode::Esc);
+        press(&mut state, KeyCode::Up);
+        press(&mut state, KeyCode::Enter);
+        assert_eq!(state.chains[&1].iter().map(|r| r.project_id).collect::<Vec<_>>(), [1,2,4]);
+        press(&mut state, KeyCode::Char('C'));
+        press(&mut state, KeyCode::Up);
+        press(&mut state, KeyCode::Up);
+        press(&mut state, KeyCode::Enter);
+        assert_eq!(state.selected_bridge_item().unwrap().id, 2);
+        assert!(state.viewed_pipeline.is_empty());
+    }
+
+    #[test]
+    fn stale_chain_response_cannot_replace_the_reopened_window() {
+        let mut state = state_with_pipeline("failed", vec![]);
+        press(&mut state, KeyCode::Char('C'));
+        let generation = state.chain_generation;
+        press(&mut state, KeyCode::Esc);
+        press(&mut state, KeyCode::Char('C'));
+        state.accept_chain(generation, None);
+        assert!(matches!(&state.overlay, Overlay::Chain(v) if v.loading));
+        state.accept_chain(state.chain_generation, None);
+        assert!(matches!(&state.overlay, Overlay::Chain(v) if v.notice.is_some() && v.runs.len() == 1));
     }
 
     #[test]
@@ -1977,7 +2040,7 @@ mod tests {
     }
 
     #[test]
-    fn tags_enter_opens_and_closes_the_detail_view() {
+    fn tags_info_and_pipeline_are_separate() {
         use crate::state::{Overlay, TagsViewState};
         use gitlab::Tag;
 
@@ -1998,8 +2061,7 @@ mod tests {
             viewing: None,
         });
 
-        // Enter on a tag opens its detail view; the overlay stays open.
-        press(&mut state, KeyCode::Enter);
+        press(&mut state, KeyCode::Char('i'));
         let Overlay::Tags(view) = &state.overlay else {
             panic!("expected tags overlay");
         };
@@ -2014,6 +2076,11 @@ mod tests {
             panic!("detail close should keep the tags overlay open");
         };
         assert!(view.viewing.is_none());
+        assert_eq!(press(&mut state, KeyCode::Enter), vec![Command::FetchTagPipeline {
+            project_id: 1, name: "v1.0.0".into(),
+        }]);
+        assert!(press(&mut state, KeyCode::Enter).is_empty());
+        assert!(state.ref_overrides.is_empty());
     }
 
     #[test]

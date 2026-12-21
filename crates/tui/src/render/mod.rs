@@ -184,6 +184,7 @@ pub(crate) fn render(frame: &mut Frame, state: &AppState) {
         Overlay::Confirm(action) => overlays::render_confirm(frame, action),
         Overlay::Variables(view) => overlays::render_variables(frame, view),
         Overlay::VariableValue(view) => overlays::render_value_window(frame, view),
+        Overlay::Chain(view) => overlays::render_chain(frame, view),
         Overlay::Pipelines(view) => overlays::render_pipelines(frame, view),
         Overlay::Environments(view) => overlays::render_environments(frame, view),
         Overlay::Tags(view) => overlays::render_tags(frame, view),

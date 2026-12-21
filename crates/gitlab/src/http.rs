@@ -81,43 +81,31 @@ impl HttpClient {
         const MAX_PAGES: usize = 1000;
 
         for _ in 0..MAX_PAGES {
-            let url = format!("{}{}&page={page}", self.base_url, path_with_query);
-            let response = self.send_get(&url, None).await?;
-
-            let next_page = next_page_from_headers(response.headers())?;
-
-            let mut batch =
-                response
-                    .json::<Vec<T>>()
-                    .await
-                    .map_err(|source| GitLabError::Decode {
-                        url: url.clone(),
-                        source,
-                    })?;
-            items.append(&mut batch);
-
-            match next_page {
-                Some(next) => {
-                    let next_page =
-                        next.parse::<usize>()
-                            .map_err(|source| GitLabError::InvalidNextPage {
-                                value: next,
-                                source,
-                            })?;
-                    if next_page <= page {
-                        return Err(GitLabError::Pagination {
-                            reason: "x-next-page does not advance",
-                        });
-                    }
-                    page = next_page;
-                }
-                None => return Ok(items),
-            }
+            let (batch, next) = self.get_page(path_with_query, page).await?;
+            items.extend(batch);
+            let Some(next) = next else { return Ok(items) };
+            page = next;
         }
 
         Err(GitLabError::Pagination {
             reason: "page limit exceeded",
         })
+    }
+
+    pub(super) async fn get_page<T: for<'de> Deserialize<'de>>(
+        &self, path: &str, page: usize,
+    ) -> Result<(Vec<T>, Option<usize>)> {
+        let url = format!("{}{path}&page={page}", self.base_url);
+        let response = self.send_get(&url, None).await?;
+        let next = next_page_from_headers(response.headers())?
+            .map(|value| value.parse::<usize>().map_err(|source| GitLabError::InvalidNextPage {
+                value, source,
+            })).transpose()?;
+        if next.is_some_and(|n| n <= page) {
+            return Err(GitLabError::Pagination { reason: "x-next-page does not advance" });
+        }
+        let items = response.json().await.map_err(|source| GitLabError::Decode { url, source })?;
+        Ok((items, next))
     }
 
     pub async fn download_job_artifacts(
@@ -276,17 +264,23 @@ impl HttpClient {
     where
         T: for<'de> Deserialize<'de>,
     {
+        self.post_body(path, None).await
+    }
+
+    pub(super) async fn post_body<T>(&self, path: &str, body: Option<&serde_json::Value>) -> Result<T>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
         let url = format!("{}{}", self.base_url, path);
+        let mut request = self.client.post(&url);
+        if let Some(value) = body {
+            request = request.json(value);
+        }
         let permit = self.limiter.acquire(self.priority).await;
-        let response =
-            self.client
-                .post(&url)
-                .send()
-                .await
-                .map_err(|source| GitLabError::Request {
-                    url: url.clone(),
-                    source,
-                })?;
+        let response = request.send().await.map_err(|source| GitLabError::Request {
+            url: url.clone(),
+            source,
+        })?;
         permit.observe(response.status(), response.headers());
         let response = response
             .error_for_status()

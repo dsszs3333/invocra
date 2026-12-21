@@ -34,3 +34,10 @@ id = 56789
 [[instance.project]]
 name = "admin"
 id = 77777
+
+# Optional MCP release checks for a project tracked directly or via a group.
+# [[instance.release]]
+# project_id = 12345
+# build_jobs = ["app_prod", "web_prod"]
+# deploy_job = "deploy_prod"
+# environment = "prod"

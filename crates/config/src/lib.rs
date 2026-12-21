@@ -13,6 +13,10 @@ pub type Result<T> = std::result::Result<T, ConfigError>;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid or duplicate release rules for project {0}")]
+    InvalidRelease(u64),
+    #[error("configuration changed or cannot be edited safely. Check [[instance]] and [[instance.release]] and retry")]
+    ReleaseEdit,
     #[error("failed to resolve home directory")]
     HomeDirUnavailable,
     #[error("failed to create config directory at {path}")]
@@ -178,9 +182,21 @@ impl RequestSettings {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseRule {
+    pub project_id: u64,
+    #[serde(default)]
+    pub build_jobs: Vec<String>,
+    pub deploy_job: Option<String>,
+    pub environment: Option<String>,
+}
+
 /// A single configured GitLab instance: its URL and the projects/groups tracked on it.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct InstanceConfig {
+    #[serde(rename = "release", default, skip_serializing_if = "Vec::is_empty")]
+    pub releases: Vec<ReleaseRule>,
     #[serde(flatten)]
     pub requests: RequestSettings,
     pub url: String,
@@ -261,6 +277,7 @@ impl RawConfig {
             let url = self.gitlab_url.ok_or(ConfigError::EmptyInstanceUrl)?;
             return Ok(AppConfig {
                 instances: vec![InstanceConfig {
+                    releases: Vec::new(),
                     requests: Default::default(),
                     url,
                     proxy: None,
@@ -280,12 +297,16 @@ impl RawConfig {
 
 /// Replaces the instance with the same `url`, or appends it when none matches. Used to add or
 /// re-configure a single instance without disturbing the others.
-pub fn upsert_instance(config: &mut AppConfig, instance: InstanceConfig) {
+pub fn upsert_instance(config: &mut AppConfig, mut instance: InstanceConfig) {
     if let Some(existing) = config
         .instances
         .iter_mut()
         .find(|candidate| candidate.url == instance.url)
     {
+        // Project discovery and the picker only replace selections.
+        if instance.releases.is_empty() {
+            instance.releases = std::mem::take(&mut existing.releases);
+        }
         *existing = instance;
     } else {
         config.instances.push(instance);
@@ -348,6 +369,17 @@ impl AppConfig {
                 });
             }
             check_url_scheme(url, instance.allow_insecure_http)?;
+            let mut ids = std::collections::HashSet::new();
+            for rule in &instance.releases {
+                let mut names = std::collections::HashSet::new();
+                if rule.project_id == 0 || !ids.insert(rule.project_id)
+                    || rule.build_jobs.iter().any(|name| !names.insert(name))
+                    || rule.build_jobs.iter().chain(&rule.deploy_job).chain(&rule.environment)
+                        .any(|value| value.trim().is_empty())
+                {
+                    return Err(ConfigError::InvalidRelease(rule.project_id));
+                }
+            }
             for group in &instance.groups {
                 group.reference()?;
             }
@@ -481,6 +513,10 @@ fn save_config_to_path(config: &AppConfig, path: &Path) -> Result<()> {
     config.validate()?;
     let raw =
         toml::to_string_pretty(config).map_err(|source| ConfigError::SerializeConfig { source })?;
+    write_config(&raw, path)
+}
+
+fn write_config(raw: &str, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| ConfigError::CreateConfigDir {
             path: parent.to_path_buf(),
@@ -501,6 +537,46 @@ fn save_config_to_path(config: &AppConfig, path: &Path) -> Result<()> {
     Ok(())
 }
 
+impl ReleaseRule {
+    pub fn preview(&self) -> Result<String> {
+        toml::to_string(self).map_err(|source| ConfigError::SerializeConfig { source })
+    }
+
+    /// Edit only the selected project's table, preserving unrelated comments and settings.
+    pub fn save(&self, path: &Path, original: &str, url: &str) -> Result<()> {
+        use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
+        let mut doc = original.parse::<DocumentMut>().map_err(|_| ConfigError::ReleaseEdit)?;
+        let host = doc.get_mut("instance").and_then(Item::as_array_of_tables_mut)
+            .and_then(|hosts| hosts.iter_mut().find(|h| h.get("url").and_then(Item::as_str) == Some(url)))
+            .ok_or(ConfigError::ReleaseEdit)?;
+        let rules = host.entry("release").or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+            .as_array_of_tables_mut().ok_or(ConfigError::ReleaseEdit)?;
+        let id = i64::try_from(self.project_id).map_err(|_| ConfigError::ReleaseEdit)?;
+        let index = rules.iter().position(|r| r.get("project_id").and_then(Item::as_integer) == Some(id));
+        let rule = self.preview()?.parse::<DocumentMut>().map_err(|_| ConfigError::ReleaseEdit)?;
+        let index = index.unwrap_or_else(|| {
+            rules.push(Table::new());
+            rules.len() - 1
+        });
+        let table = rules.get_mut(index).ok_or(ConfigError::ReleaseEdit)?;
+        for key in ["deploy_job", "environment"] {
+            if !rule.contains_key(key) {
+                table.remove(key);
+            }
+        }
+        for (key, value) in rule.iter() {
+            table.insert(key, value.clone());
+        }
+        let raw = doc.to_string();
+        let parsed: RawConfig = toml::from_str(&raw).map_err(|_| ConfigError::ReleaseEdit)?;
+        parsed.into_app_config()?.validate()?;
+        if fs::read_to_string(path).as_deref().ok() != Some(original) {
+            return Err(ConfigError::ReleaseEdit);
+        }
+        write_config(&raw, path)
+    }
+}
+
 /// Information about config bootstrap side effects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigBootstrap {
@@ -518,6 +594,62 @@ mod tests {
         config_dir, default_config, load_config_from_path, AppConfig, ConfigError, GroupEntry,
         InstanceConfig, ProjectEntry, Settings,
     };
+
+    #[test]
+    fn release_edit_preserves_other_instances_and_detects_concurrent_changes() {
+        let home = tempdir().unwrap();
+        let path = home.path().join("projects.toml");
+        let raw = r#"# Keep this comment
+[[instance]]
+url = "https://one.example"
+[[instance.group]]
+id = 3
+[[instance]]
+url = "https://two.example"
+[[instance.release]]
+project_id = 1
+deploy_job = "other"
+"#;
+        fs::write(&path, raw).unwrap();
+        let mut rule = super::ReleaseRule {
+            project_id: 1, build_jobs: vec!["build".into()],
+            deploy_job: Some("deploy_prod".into()), environment: Some("prod".into()),
+        };
+        let url = "https://one.example";
+        rule.save(&path, raw, url).unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.starts_with("# Keep this comment"));
+        assert!(rule.save(&path, raw, url).is_err());
+        rule.environment = None;
+        rule.deploy_job = Some("ship".into());
+        rule.save(&path, &updated, url).unwrap();
+        let cfg = load_config_from_path(&path).unwrap();
+        assert_eq!(cfg.instances[0].releases, vec![rule]);
+        assert_eq!(cfg.instances[1].releases[0].deploy_job.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn release_rules_survive_selection_changes_and_reject_duplicates() {
+        let home = tempdir().unwrap();
+        let path = home.path().join("projects.toml");
+        fs::write(&path, r#"
+            [[instance]]
+            url = "https://gitlab.example"
+            [[instance.release]]
+            project_id = 42
+            deploy_job = "deploy_prod"
+        "#).unwrap();
+        let mut config = load_config_from_path(&path).unwrap();
+        let mut selection = config.instances[0].clone();
+        selection.releases.clear();
+        super::upsert_instance(&mut config, selection);
+        super::save_config_to_path(&config, &path).unwrap();
+        let mut saved = load_config_from_path(&path).unwrap();
+        let rules = &mut saved.instances[0].releases;
+        assert_eq!(rules[0].deploy_job.as_deref(), Some("deploy_prod"));
+        rules.push(rules[0].clone());
+        assert!(matches!(saved.validate(), Err(ConfigError::InvalidRelease(42))));
+    }
 
     #[test]
     fn parses_legacy_flat_config_as_single_instance() {
@@ -541,6 +673,7 @@ id = 42
             config,
             AppConfig {
                 instances: vec![InstanceConfig {
+                    releases: Vec::new(),
                     requests: Default::default(),
                     url: "https://gitlab.com".into(),
                     proxy: None,
@@ -720,6 +853,7 @@ path = "my-org"
         let config = AppConfig {
             instances: vec![
                 InstanceConfig {
+                    releases: Vec::new(),
                     requests: Default::default(),
                     url: "https://gitlab.example.com".into(),
                     proxy: Some("socks5://127.0.0.1:1080".into()),
@@ -735,6 +869,7 @@ path = "my-org"
                     }],
                 },
                 InstanceConfig {
+                    releases: Vec::new(),
                     requests: Default::default(),
                     url: "https://git.corp".into(),
                     proxy: None,
@@ -777,6 +912,7 @@ path = "my-org"
     fn validate_rejects_plaintext_http_without_optin() {
         let config = AppConfig {
             instances: vec![InstanceConfig {
+                releases: Vec::new(),
                 requests: Default::default(),
                 url: "http://git.local".into(),
                 proxy: None,

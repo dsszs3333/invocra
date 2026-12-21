@@ -1,3 +1,5 @@
+mod mcp;
+
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 
@@ -30,8 +32,35 @@ enum Commands {
     Auth(AuthCommand),
     Config(ConfigCommand),
     Doctor,
+    /// Configure checks for tagged releases.
+    #[command(subcommand)]
+    Release(ReleaseCommand),
+    /// Serve configured GitLab projects over MCP on stdin/stdout.
+    Mcp {
+        /// Allow requests for actions. Each requires separate terminal approval.
+        #[arg(long)]
+        allow_write: bool,
+        /// Report startup and first connection timings on stderr.
+        #[arg(long)]
+        timings: bool,
+    },
+    /// Review and confirm one pending MCP action in a trusted terminal.
+    Approve { id: String },
     /// Run the interactive setup wizard, preserving other configured instances.
     Setup,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReleaseCommand {
+    /// Suggest project rules from recent tag pipelines and ask before saving.
+    Detect {
+        /// Configured instance URL. Select interactively if omitted.
+        #[arg(long)]
+        url: Option<String>,
+        /// Configured project ID. Select interactively if omitted.
+        #[arg(long)]
+        project_id: Option<u64>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -76,8 +105,6 @@ fn main() -> Result<()> {
     #[cfg(feature = "dhat-heap")]
     let _dhat = dhat::Profiler::new_heap();
 
-    init_tracing();
-
     // Build the runtime explicitly so we can force-stop it on exit. The TUI's key reader runs as
     // a blocking task in an endless `event::poll` loop; with `#[tokio::main]` the runtime would
     // wait on that thread forever and the process would not exit after `q`.
@@ -92,6 +119,9 @@ fn main() -> Result<()> {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    if !matches!(cli.command, Some(Commands::Mcp { .. } | Commands::Approve { .. })) {
+        init_tracing();
+    }
     if cli.demo {
         return tui::run_dashboard(vec![tui::InstanceRuntime::demo().await?], false).await;
     }
@@ -104,6 +134,10 @@ async fn run() -> Result<()> {
             ConfigSubcommand::Path => print_config_path()?,
             ConfigSubcommand::Discover { url } => discover_projects(url).await?,
         },
+        Some(Commands::Mcp { allow_write, timings }) => mcp::serve(allow_write, timings).await?,
+        Some(Commands::Approve { id }) => mcp::approve(&id).await?,
+        Some(Commands::Release(ReleaseCommand::Detect { url, project_id })) =>
+            mcp::detect(url, project_id).await?,
         Some(Commands::Doctor) => doctor().await?,
         Some(Commands::Setup) => {
             let bootstrap = ensure_config_exists()?;
@@ -326,6 +360,7 @@ async fn discover_projects(url: Option<String>) -> Result<()> {
     config::upsert_instance(
         &mut config,
         InstanceConfig {
+            releases: Vec::new(),
             requests,
             url: target_url.clone(),
             proxy,
@@ -420,6 +455,7 @@ fn merge_setup_instances(
     }
     for rt in instances {
         let instance = InstanceConfig {
+            releases: Vec::new(),
             requests: config.request_overrides_for(&rt.url),
             url: rt.url.clone(),
             proxy: config.proxy_for(&rt.url),
@@ -451,7 +487,7 @@ mod tests {
         assert!(help.contains("Invocra"));
         assert!(help.contains("--demo"));
         assert!(help.contains("without a GitLab account"));
-        for name in ["auth", "config", "doctor", "setup"] {
+        for name in ["auth", "config", "doctor", "setup", "mcp", "approve", "release"] {
             assert!(command.find_subcommand(name).is_some(), "{name}");
         }
     }
@@ -477,6 +513,7 @@ mod tests {
     fn discovery_url_enforces_instance_transport_policy_before_loading_token() {
         let mut cfg = config::AppConfig {
             instances: vec![config::InstanceConfig {
+                releases: Vec::new(),
                 requests: Default::default(),
                 url: "http://git.example".into(),
                 proxy: None,
@@ -500,6 +537,7 @@ mod tests {
     #[test]
     fn explicit_setup_updates_one_instance_without_losing_others() {
         let make = |url: &str| config::InstanceConfig {
+            releases: Vec::new(),
             requests: Default::default(),
             url: url.into(),
             proxy: Some("socks5://localhost:1080".into()),

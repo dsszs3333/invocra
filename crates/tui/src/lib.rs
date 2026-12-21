@@ -25,6 +25,7 @@ use tracing::{error, warn};
 
 mod actions;
 mod cache;
+mod chain;
 mod demo;
 mod input;
 mod onboarding;
@@ -32,6 +33,7 @@ mod picker;
 mod refresh;
 mod render;
 mod state;
+pub use state::sanitize_trace;
 
 pub use picker::run_project_picker;
 
@@ -105,6 +107,7 @@ struct Dashboard {
     /// Global pipeline-completion notification preference, applied to each tab's state.
     notifications_enabled: bool,
     /// True while a fast spinner-redraw tick chain is alive, so we never start a second one.
+    chain_task: Option<tokio::task::JoinHandle<()>>,
     spinner_running: bool,
 }
 
@@ -161,6 +164,7 @@ impl Dashboard {
             state,
             state_dirty: false,
             notifications_enabled,
+            chain_task: None,
             spinner_running: false,
         })
     }
@@ -219,6 +223,9 @@ impl Dashboard {
     }
 
     fn stop_refreshes(&mut self) {
+        if let Some(task) = self.chain_task.take() {
+            task.abort();
+        }
         self.open_details_key = None;
         if let Some(task) = self.open_details_task.take() {
             task.abort();
@@ -672,10 +679,22 @@ enum AppEvent {
         result:
             std::result::Result<(gitlab::Pipeline, Vec<gitlab::Job>, Vec<gitlab::Bridge>), String>,
     },
+    ChainLoaded {
+        instance: usize,
+        generation: u64,
+        result: Option<gitlab::PipelineChain>,
+    },
     TagsLoaded {
+        generation: u64,
         instance: usize,
         project_id: u64,
         result: std::result::Result<Vec<gitlab::Tag>, String>,
+    },
+    TagPipelineLoaded {
+        generation: u64,
+        instance: usize,
+        project_id: u64,
+        result: std::result::Result<Option<gitlab::Pipeline>, String>,
     },
     TagCreated {
         instance: usize,
@@ -797,6 +816,7 @@ async fn add_instances_via_wizard(dashboard: &mut Dashboard) -> Result<()> {
         config::upsert_instance(
             &mut cfg,
             config::InstanceConfig {
+                releases: Vec::new(),
                 requests,
                 url: rt.url.clone(),
                 proxy,
@@ -855,10 +875,8 @@ async fn run_loop(
         let Some(event) = rx.recv().await else {
             break Ok(Outcome::Quit);
         };
-        let Some(event) = handle_refresh_event(event, dashboard, &tx) else {
-            continue;
-        };
-        let Some(event) = handle_list_event(event, dashboard) else {
+        let Some(event) = handle_refresh_event(event, dashboard, &tx)
+            .and_then(|event| handle_list_event(event, dashboard)) else {
             continue;
         };
         let Some(event) = handle_mr_event(event, dashboard, &tx) else {
@@ -915,6 +933,8 @@ async fn run_loop(
             | AppEvent::PipelinesLoaded { .. }
             | AppEvent::EnvironmentsLoaded { .. }
             | AppEvent::PipelineJobsLoaded { .. }
+            | AppEvent::TagPipelineLoaded { .. }
+            | AppEvent::ChainLoaded { .. }
             | AppEvent::TagsLoaded { .. }
             | AppEvent::TagCreated { .. }
             | AppEvent::MergeRequestsLoaded { .. }
@@ -1161,7 +1181,13 @@ fn handle_list_event(event: AppEvent, dashboard: &mut Dashboard) -> Option<AppEv
                 apply_list_result(result, list);
             }
         }
+        AppEvent::ChainLoaded { instance, generation, result } => {
+            if instance == dashboard.instance_generation {
+                dashboard.state.accept_chain(generation, result);
+            }
+        }
         AppEvent::TagsLoaded {
+            generation,
             instance,
             project_id,
             result,
@@ -1169,7 +1195,9 @@ fn handle_list_event(event: AppEvent, dashboard: &mut Dashboard) -> Option<AppEv
             let Overlay::Tags(view) = &mut dashboard.state.overlay else {
                 return None;
             };
-            if instance == dashboard.instance_generation && view.project_id == project_id {
+            if instance == dashboard.instance_generation && view.project_id == project_id
+                && generation == dashboard.state.tags_generation
+            {
                 let list = (
                     &mut view.loading,
                     &mut view.tags,
@@ -1280,6 +1308,24 @@ fn handle_action_event(
                 return None;
             }
             handle_trace_loaded(project_id, job_id, generation, result, dashboard, tx);
+        }
+        AppEvent::TagPipelineLoaded { instance, generation, project_id, result } => {
+            let state = &mut dashboard.state;
+            if instance != dashboard.instance_generation || generation != state.tags_generation
+                || state.selected_item().map(|item| item.configured.id) != Some(project_id)
+            {
+                return None;
+            }
+            let Overlay::Tags(view) = &mut state.overlay else { return None };
+            view.loading = false;
+            match result {
+                Ok(Some(pipeline)) => {
+                    let command = input::view_pipeline(state, project_id, pipeline);
+                    handle_command(command, dashboard, tx);
+                }
+                Ok(None) => view.error = Some("No pipeline for this tag’s current commit".into()),
+                Err(error) => view.error = Some(error),
+            }
         }
         AppEvent::TagCreated {
             instance,
@@ -1799,6 +1845,7 @@ fn handle_tag_created(
             state.overlay = Overlay::None;
             state.ref_overrides.insert(project_id, tag_name.clone());
             // A new tracked ref means a different latest pipeline; drop any open history view.
+            state.chains.remove(&project_id);
             state.viewed_pipeline.remove(&project_id);
             state.status_message = format!("Created tag {tag_name}; now tracking it");
             true
@@ -1890,6 +1937,7 @@ fn handle_pipeline_jobs_loaded(
     if view.pipeline.id != pipeline_id {
         return None;
     }
+    let initial = view.details_updated_at.is_none();
     view.loading = false;
     match result {
         Ok((pipeline, jobs, bridges)) => {
@@ -1908,6 +1956,9 @@ fn handle_pipeline_jobs_loaded(
         .retain(|(pid, _)| *pid != pipeline_project_id);
     // Clamp the job cursor to the freshly loaded list.
     state.ensure_selection();
+    if initial && state.selected_project_id == Some(project_id) {
+        state.restore_trigger();
+    }
     state.sync_open_log_with_snapshot(pipeline_project_id)
 }
 
@@ -1937,6 +1988,12 @@ fn handle_input(
         CEvent::Mouse(mouse) => handle_mouse(mouse, &mut dashboard.state, term_area),
         _ => return None,
     };
+
+    if !matches!(dashboard.state.overlay, Overlay::Chain(_)) {
+        if let Some(task) = dashboard.chain_task.take() {
+            task.abort();
+        }
+    }
 
     // Keep the trace wrapped to the pane width; runs after apply_key so a just-opened log is sized
     // too. Like viewport_height, this only refreshes on key/mouse, so a bare resize re-wraps on the
@@ -1998,6 +2055,11 @@ fn handle_command(
         Command::FetchVariables { project_id } => {
             spawn_variables_fetch(tx.clone(), instance, client.clone(), project_id)
         }
+        Command::FetchChain { project_id, pipeline_id } => {
+            dashboard.chain_task = Some(chain::fetch(
+                client.clone(), tx.clone(), instance, dashboard.state.chain_generation, project_id, pipeline_id,
+            ));
+        }
         Command::FetchPipelines { project_id, ref_ } => {
             spawn_pipelines_fetch(tx.clone(), instance, client.clone(), project_id, ref_)
         }
@@ -2005,21 +2067,13 @@ fn handle_command(
             spawn_environments_fetch(tx.clone(), instance, client.clone(), project_id)
         }
         Command::FetchTags { project_id } => {
-            spawn_tags_fetch(tx.clone(), instance, client.clone(), project_id)
+            spawn_tags_fetch(tx.clone(), instance, client.clone(), project_id, dashboard.state.tags_generation)
         }
-        Command::CreateTag {
-            project_id,
-            tag_name,
-            ref_,
-            message,
-        } => spawn_tag_create(
-            tx.clone(),
-            instance,
-            client.clone(),
-            project_id,
-            tag_name,
-            ref_,
-            message,
+        Command::FetchTagPipeline { project_id, name } => actions::spawn_tag_pipeline_fetch(
+            tx.clone(), instance, client.clone(), project_id, dashboard.state.tags_generation, name,
+        ),
+        Command::CreateTag { project_id, tag_name, ref_, message } => spawn_tag_create(
+            tx.clone(), instance, client.clone(), project_id, tag_name, ref_, message,
         ),
         Command::FetchMergeRequests { scope, project_id } => spawn_merge_requests_fetch(
             tx.clone(),
@@ -2269,6 +2323,10 @@ fn handle_scroll(down: bool, state: &mut AppState, term_area: Rect, point: Posit
             }
             return;
         }
+        Overlay::Chain(view) => {
+            step(&mut view.selected, view.runs.len(), down);
+            return;
+        }
         Overlay::Pipelines(view) => {
             step(&mut view.selected, view.pipelines.len(), down);
             return;
@@ -2319,6 +2377,51 @@ fn handle_scroll(down: bool, state: &mut AppState, term_area: Rect, point: Posit
     }
 }
 
+fn click_overlay(state: &mut AppState, term_area: Rect, point: Position, double: bool) -> Vec<Command> {
+    // An open overlay owns the screen, so its list is the only click target.
+    match &mut state.overlay {
+        Overlay::Variables(view) => {
+            let hit = render::overlays::variables_body(term_area, view)
+                .and_then(|(body, _)| hit_row(body, view.selected, view.matching().len(), point));
+            if let Some(index) = hit {
+                view.select_at(index);
+            }
+            activate_if(state, double && hit.is_some())
+        }
+        Overlay::Chain(view) => {
+            let body = render::overlays::chain_body(term_area, view.runs.len());
+            let hit = hit_row(body, view.selected, view.runs.len(), point);
+            if let Some(index) = hit {
+                view.selected = index;
+            }
+            activate_if(state, double && hit.is_some())
+        }
+        Overlay::Pipelines(view) => {
+            let hit = render::overlays::pipelines_body(term_area, view)
+                .and_then(|(body, _)| hit_row(body, view.selected, view.pipelines.len(), point));
+            if let Some(index) = hit {
+                view.select_at(index);
+            }
+            activate_if(state, double && hit.is_some())
+        }
+        Overlay::Tags(view) => {
+            let hit = render::overlays::tags_body(term_area, view)
+                .and_then(|(body, _)| hit_row(body, view.selected, view.tags.len(), point));
+            if let Some(index) = hit {
+                view.select_at(index);
+            }
+            activate_if(state, double && hit.is_some())
+        }
+        // Value selection was handled earlier; the other modal overlays are keyboard-only.
+        Overlay::VariableValue(_)
+        | Overlay::Environments(_)
+        | Overlay::Help
+        | Overlay::Confirm(_)
+        | Overlay::ActionMenu(_)
+        | Overlay::None => Vec::new(),
+    }
+}
+
 /// Picks the item under a left-click: the open overlay's list if one is up, otherwise the projects,
 /// branches, or jobs row under the pointer (also focusing that panel). A second click on the same
 /// spot within [`DOUBLE_CLICK`] activates the item, as if Enter were pressed. Clicks elsewhere do
@@ -2331,40 +2434,8 @@ fn handle_click(state: &mut AppState, term_area: Rect, point: Position) -> Vec<C
     );
     state.last_click = Some((now, point.x, point.y));
 
-    // An open overlay owns the screen, so its list is the only click target.
-    match &mut state.overlay {
-        Overlay::Variables(view) => {
-            let hit = render::overlays::variables_body(term_area, view)
-                .and_then(|(body, _)| hit_row(body, view.selected, view.matching().len(), point));
-            if let Some(index) = hit {
-                view.select_at(index);
-            }
-            return activate_if(state, double && hit.is_some());
-        }
-        Overlay::Pipelines(view) => {
-            let hit = render::overlays::pipelines_body(term_area, view)
-                .and_then(|(body, _)| hit_row(body, view.selected, view.pipelines.len(), point));
-            if let Some(index) = hit {
-                view.select_at(index);
-            }
-            return activate_if(state, double && hit.is_some());
-        }
-        Overlay::Tags(view) => {
-            let hit = render::overlays::tags_body(term_area, view)
-                .and_then(|(body, _)| hit_row(body, view.selected, view.tags.len(), point));
-            if let Some(index) = hit {
-                view.select_at(index);
-            }
-            // A double-click opens the selected tag's detail view, as Enter would.
-            return activate_if(state, double && hit.is_some());
-        }
-        // Value selection was handled earlier; the other modal overlays are keyboard-only.
-        Overlay::VariableValue(_)
-        | Overlay::Environments(_)
-        | Overlay::Help
-        | Overlay::Confirm(_)
-        | Overlay::ActionMenu(_) => return Vec::new(),
-        Overlay::None => {}
+    if state.overlay != Overlay::None {
+        return click_overlay(state, term_area, point, double);
     }
 
     let hint = !state.request_hint.is_empty();
@@ -2706,6 +2777,7 @@ mod tests {
             state: crate::state::AppState::new(sources),
             state_dirty: false,
             notifications_enabled: false,
+            chain_task: None,
             spinner_running: false,
         }
     }

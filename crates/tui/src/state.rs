@@ -132,6 +132,7 @@ pub(crate) enum Overlay {
     /// Full-value viewer opened from the variables overlay; supports mouse substring selection.
     VariableValue(ValueViewState),
     Pipelines(PipelinesViewState),
+    Chain(crate::chain::ChainView),
     Environments(EnvironmentsViewState),
     Tags(TagsViewState),
     /// lazygit-style context menu of actions for the focused job/pipeline.
@@ -668,7 +669,7 @@ impl PipelinesViewState {
 /// Turns a raw GitLab job trace into clean display lines: strips ANSI escape sequences,
 /// collapses carriage-return overwrites (progress bars, GitLab's `\r\x1b[0K` line clears),
 /// and removes Runner stream headers and section fold markers while keeping timestamps.
-fn sanitize_trace(trace: &str) -> Vec<String> {
+pub fn sanitize_trace(trace: &str) -> Vec<String> {
     strip_ansi(trace)
         .lines()
         .filter_map(sanitize_line)
@@ -1038,6 +1039,9 @@ pub struct AppState {
     pub(crate) in_flight: HashSet<(u64, u64)>,
     /// Monotonic counter tagging log-viewer fetches; see [`LogViewState::generation`].
     pub(crate) log_generation: u64,
+    pub(crate) tags_generation: u64,
+    pub(crate) chain_generation: u64,
+    pub(crate) chains: HashMap<u64, Vec<gitlab::PipelineLink>>,
     /// In-memory only cache of CI/CD variables per project, for instant re-open.
     /// These are secrets, so this is never serialized to disk (see [`VariablesViewState`]).
     pub(crate) variables_cache: HashMap<u64, Vec<ProjectVariable>>,
@@ -1103,6 +1107,9 @@ impl AppState {
             pending_actions: HashSet::new(),
             in_flight: HashSet::new(),
             log_generation: 0,
+            tags_generation: 0,
+            chain_generation: 0,
+            chains: HashMap::new(),
             variables_cache: HashMap::new(),
             viewed_pipeline: HashMap::new(),
             mr_panel: MrPanelState::default(),
@@ -1170,6 +1177,9 @@ impl AppState {
             pending_actions: HashSet::new(),
             in_flight: HashSet::new(),
             log_generation: 0,
+            tags_generation: 0,
+            chain_generation: 0,
+            chains: HashMap::new(),
             variables_cache: HashMap::new(),
             viewed_pipeline: HashMap::new(),
             mr_panel: MrPanelState::default(),
@@ -1254,6 +1264,7 @@ impl AppState {
             }
         }
         matches!(&self.overlay, Overlay::Variables(view) if view.loading)
+            || matches!(&self.overlay, Overlay::Chain(view) if view.loading)
             || matches!(&self.overlay, Overlay::Pipelines(view) if view.loading)
             || matches!(&self.overlay, Overlay::Tags(view) if view.loading)
     }
@@ -1586,6 +1597,7 @@ impl AppState {
         };
         if changed {
             // A different tracked ref means a different latest pipeline; drop any history view.
+            self.chains.remove(&project_id);
             self.viewed_pipeline.remove(&project_id);
             self.status_message = if is_default {
                 format!("Tracking default branch for project {project_id}")
@@ -1602,6 +1614,7 @@ impl AppState {
     pub(crate) fn unpin_selected_project(&mut self) -> Option<u64> {
         let project_id = self.selected_project_id?;
         if self.ref_overrides.remove(&project_id).is_some() {
+            self.chains.remove(&project_id);
             self.viewed_pipeline.remove(&project_id);
             self.status_message = format!("Tracking default branch for project {project_id}");
             Some(project_id)
@@ -1632,6 +1645,7 @@ impl AppState {
         // result, and a retry may have minted a new job id, so clear by project rather than item.
         self.in_flight.retain(|(pid, _)| *pid != project_id);
         // A fresh snapshot reflects the latest pipeline; stop showing a stale history view.
+        self.chains.remove(&project_id);
         self.viewed_pipeline.remove(&project_id);
         self.merge_snapshot(snapshot);
         self.sync_open_log_with_snapshot(project_id)

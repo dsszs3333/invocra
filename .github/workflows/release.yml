@@ -76,12 +76,19 @@ jobs:
           tar -xzf "dist/invocra-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/invocra-release-smoke"
           "$RUNNER_TEMP/invocra-release-smoke/invocra" --help
           test "$("$RUNNER_TEMP/invocra-release-smoke/invocra" --version)" = "invocra ${RELEASE_TAG#v}"
+      - name: Extract release notes from the changelog
+        run: |
+          awk -v version="${RELEASE_TAG#v}" '
+            /^## / { if (found) exit; found = ($2 == version); next }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: invocra ${{ env.RELEASE_TAG }}
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
           fail_on_unmatched_files: true
           files: dist/*

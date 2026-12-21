@@ -1,48 +1,36 @@
 # Invocra
 
-A lazygit-style terminal dashboard for GitLab™ CI — watch pipelines across projects, read logs and retry jobs without leaving the terminal.
+Watch GitLab pipelines across projects from one terminal. Open a release tag, follow a trigger into another project and read the job log.
+You do not need a local copy of the repository.
 
 ![Invocra demo showing project pipelines, branch selection, log search and a simulated job retry](assets/ci-workflow.gif)
 
-Try it without a GitLab account: `invocra --demo`
-
 ```bash
 brew install dsszs3333/tap/invocra
+invocra --demo
 ```
 
-Keep several projects in view, follow a different branch in each, inspect job logs
-and retry failed builds. No repository checkout needed.
-
-Built with the help of AI.
+[Installation](#installation) · [Quick start](#quick-start) · [Hotkeys](#hotkeys) · [Local MCP server](#local-mcp-server) · [Changelog](CHANGELOG.md)
 
 ## Demo
 
-Run `invocra --demo` to explore the dashboard using built-in sample GitLab data.
-
-Watch CI across projects, pin a branch, open a failed job's log, search with `/`,
-then select the failed job in the pipeline pane, press `R` and confirm to simulate
-a retry. Demo actions only show a status message; sample data stays unchanged and
-no new run is created.
+Use `invocra --demo` without a GitLab account. Select a failed job and press `Enter` to open its log.
+Press `/` to find an error. In the pipeline pane, press `R` to simulate a retry.
+The demo shows a status message. It leaves the sample data intact and sends no requests to GitLab.
 
 ## Features
 
-- **Project and group dashboard**: static `[[project]]` entries plus `[[group]]` — group projects are pulled in automatically on every refresh (new projects show up on their own)
-- **Per-project branch selection**: a branches pane under the project list; by default the dashboard follows the repository's default branch, `enter` pins another (`u` to unpin), and status and pipeline update for the selected ref. The choice persists across runs
-- **Pipeline actions**: retry a failed pipeline/job, cancel a running one, play manual jobs — all behind a confirm dialog
-- **Job logs**: scrollable viewer; running jobs get a follow mode (like `less +F`, refreshing every 3–15s as output changes, within the instance request budget)
-- **CI/CD variables**: read-only view, values masked until explicitly revealed (requires the Maintainer role)
-- **lazygit UI**: five panes (projects, branches, pipeline/jobs, log, merge requests), focus via `tab` or `1`–`5`, filter `/`, help `?`, hotkey bar at the bottom
-- **Pipeline history and downstreams**: inspect previous pipelines and follow bridge jobs into their downstream project
-- **Merge requests**: project/created/assigned lists, head pipelines, approval and merge with reviewed-SHA confirmation
-- **Environments, tags and artifacts**: browse deployments, create tags and download job archives
-- **Offline cache**: last-known data is shown when the network is unavailable
-- Token is stored in the OS keyring (or in `INVOCRA_GITLAB_TOKEN`)
+- Watch a different branch in each project. Invocra remembers your choice between sessions.
+- Open a tag with `T` and `Enter`. Press `C` to see which pipeline triggered the deployment.
+- Follow a running job, search its log or download its artifacts.
+- Start manual jobs, retry failures and cancel active pipelines after you review the action.
+- Inspect merge requests, review the commit and approve or merge the change.
+- Browse environments, deployments and masked CI/CD variables.
+- Connect an agent to the [local MCP server](#local-mcp-server) for read-only access by default.
 
 ## Installation
 
-`invocra --demo` — try it without a GitLab account.
-
-Source repository: [dsszs3333/invocra](https://github.com/dsszs3333/invocra).
+Choose one method. After installation, run `invocra --version` to see which copy your shell uses.
 
 ### Homebrew (macOS and Linux)
 
@@ -51,10 +39,10 @@ brew install dsszs3333/tap/invocra
 invocra --version
 ```
 
-The public [Homebrew tap](https://github.com/dsszs3333/homebrew-tap) builds v0.3.0
-from source. Homebrew installs Rust as a build dependency; installation can take several minutes.
+The [Homebrew tap](https://github.com/dsszs3333/homebrew-tap) builds Invocra from source.
+Homebrew installs Rust for the build. Installation can take several minutes.
 
-To update an existing installation:
+If you already use the tap, update your installation.
 
 ```bash
 brew update
@@ -63,20 +51,23 @@ brew upgrade dsszs3333/tap/invocra
 
 ### Linux x86_64 release
 
-Download [v0.3.0](https://github.com/dsszs3333/invocra/releases/tag/v0.3.0), verify the checksum and install the binary:
+Use the [Linux archive](https://github.com/dsszs3333/invocra/releases/tag/v0.4.0) on x86_64 with glibc 2.39 or later.
+On other systems, use Homebrew or build from source.
+
+Download the archive and its checksum. If the checksum fails, stop before extraction.
 
 ```bash
 mkdir -p invocra-download
 cd invocra-download
-curl -fLO https://github.com/dsszs3333/invocra/releases/download/v0.3.0/invocra-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
-curl -fLO https://github.com/dsszs3333/invocra/releases/download/v0.3.0/SHA256SUMS
-sha256sum --check SHA256SUMS
-tar -xzf invocra-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/dsszs3333/invocra/releases/download/v0.4.0/invocra-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/dsszs3333/invocra/releases/download/v0.4.0/SHA256SUMS
+sha256sum --check SHA256SUMS &&
+tar -xzf invocra-v0.4.0-x86_64-unknown-linux-gnu.tar.gz &&
 install -Dm755 invocra "$HOME/.local/bin/invocra"
 "$HOME/.local/bin/invocra" --version
 ```
 
-Ensure `~/.local/bin` is on your `PATH`. This archive requires Linux x86_64 and glibc 2.39 or newer. On macOS, Linux ARM64, or systems with older glibc, use the pinned source installation below.
+Add `~/.local/bin` to your `PATH`.
 
 ### crates.io (Rust 1.88 or newer)
 
@@ -88,52 +79,43 @@ invocra --version
 ### From a pinned Git tag (Rust 1.88 or newer)
 
 ```bash
-cargo install --git https://github.com/dsszs3333/invocra.git --tag v0.3.0 --locked invocra
+cargo install --git https://github.com/dsszs3333/invocra.git --tag v0.4.0 --locked invocra
 invocra --version
 ```
 
-### Local source build (Rust 1.88 or newer)
-
-```bash
-cargo install --path crates/app --locked
-# or build without installing:
-cargo build --release --locked -p invocra
-./target/release/invocra --help
-```
+For a local checkout, see [Building from source](#building-from-source).
 
 ## Quick start
 
-Just run it — on first launch a setup wizard opens right in the interface:
+1. Run `invocra` to open the setup wizard.
+2. Enter the GitLab instance URL.
+3. Enter a personal access token. Use `read_api` for viewing or `api` for write actions.
+4. Select groups and projects. Press `Tab` to switch lists or `/` to filter.
+5. In the dashboard, select a project. Press `Enter` to inspect its pipeline.
 
-```bash
-invocra
-```
+The dashboard follows the default branch. In the branches pane, press `Enter` to pin another branch.
+Press `u` to return to the default branch. To add an instance, press `a`.
 
-A three-step wizard: **(1)** GitLab URL → **(2)** Personal Access Token (scope `api`, stored in the keyring) → **(3)** select groups and projects (multi-select, `tab` switches lists, `/` filters). After that the dashboard opens immediately and your selection is written to the config.
+| Task | Command |
+|---|---|
+| Open the setup wizard again | `invocra setup` |
+| Save a token for one instance | `invocra auth login --url https://gitlab.example` |
+| Select projects | `invocra config discover` |
+| Find the configuration file | `invocra config path` |
+| Test the configuration, token and API access | `invocra doctor` |
 
-Alternatively, configure via the CLI:
+Invocra stores a separate token for each instance in macOS Keychain, Windows Credential Manager or the Linux kernel keyring.
+On Linux, tokens expire on reboot and can expire at the end of a session.
+If a token expires, run `invocra auth login` again. Your project list stays intact.
 
-```bash
-invocra setup             # run or retry interactive setup
-invocra auth login        # save the token
-invocra config discover   # select projects
-invocra doctor            # check config, token, and API access
-```
-
-On Linux, `linux-native` stores credentials in the kernel keyring: they do not survive
-reboot and can expire with the session. Re-run `invocra auth login --url <url>`;
-a missing token does not replace your saved projects or open setup automatically.
-macOS uses Keychain; Windows uses Credential Manager.
-
-The token can also be supplied via an environment variable (handy on servers and on Linux without a keyring):
-
-```bash
-export INVOCRA_GITLAB_TOKEN=glpat-...
-```
+**Warning**
+`INVOCRA_GITLAB_TOKEN` supplies the same token to every configured instance.
+If the instances need different credentials, use the keyring.
+On a server without a keyring, supply the variable through your secret manager.
 
 ## Configuration
 
-`~/.config/invocra/projects.toml` — one or more GitLab instances:
+Edit `~/.config/invocra/projects.toml` and restart Invocra. Put each project or group under its GitLab instance.
 
 ```toml
 [[instance]]
@@ -152,7 +134,7 @@ id = 12345
 name = "other-org/tool"
 id = 67890
 
-# A second instance — switch between them in the dashboard with [ and ].
+# Press [ or ] to switch instances.
 [[instance]]
 url = "https://git.corp"
 
@@ -162,25 +144,20 @@ id = 42
 
 # Global settings (optional).
 [settings]
-# Audible beep + desktop notification when a watched pipeline finishes. Defaults to true.
+# Notify me when a watched pipeline finishes.
 notifications = true
 ```
 
-Duplicates (a project listed both in a group and in `[[instance.project]]`) are collapsed; the name comes from `[[instance.project]]`.
-Instances can be added on first run (the wizard asks "add another?") or later straight from the dashboard with the `a` key. The token is stored in the keyring per instance; the CLI alternative is
-`invocra auth login --url <url>` (with a single instance, `--url` can be omitted).
-
-Tokens saved by older versions under a single global keyring account must be saved
-again with `invocra auth login --url <url>`. They are never reused automatically
-for another instance.
-
-The old flat format (`gitlab_url` + top-level `[[project]]`/`[[group]]`) is still read as a single instance.
+Invocra refreshes group membership on each dashboard refresh.
+If a project also has its own entry, Invocra shows it once and uses the name from that entry.
+The legacy format with `gitlab_url` and top-level projects or groups still works for one instance.
+If you used a single global keyring entry, save the token again for each instance.
 
 ### Request limits and manual refresh
 
-Configure these in `~/.config/invocra/projects.toml`, then restart Invocra.
-The TUI displays the effective mode, budget and whether each value comes from an
-instance override or the defaults. It does not edit these settings.
+Invocra starts with automatic refresh and a limit of 80 requests per minute per instance.
+The dashboard shows the active values and their source.
+Add the fields to your existing tables. Use only one `[settings]` table.
 
 ```toml
 [settings]
@@ -199,64 +176,50 @@ auto_refresh = false
 # Add this instance's projects / groups here.
 ```
 
-Merge these fields into your existing tables; do not create a second `[settings]`
-table. Both fields can be set globally and overridden independently per instance.
-Omitted fields inherit the global value; built-in defaults are **80 requests/minute**
-and **automatic refresh**. A limit must be a positive integer; `"unlimited"` explicitly
-removes a local cap, including an inherited one. `0` does not mean unlimited.
+An instance can override either value. Use a positive integer or `"unlimited"` for `requests_per_minute`.
+The value `0` is invalid. GitLab limits still apply.
 
-Each instance has its own budget and cooldown. All requests to GitLab share it,
-including list pages, logs, actions and artifact requests. Requests are paced rather
-than sent in a burst; queued interactive requests take priority over automatic polling.
-Within automatic polling, the pipeline currently displayed gets up to two request slots
-before one slot goes to other active projects waiting for budget. This applies to latest,
-historical, downstream and MR pipelines. Navigation replaces queued polls at the new priority;
-manual actions are preserved. The other active projects continue updating in the background.
-With many active projects, updates therefore take longer. Background refresh reuses
-project metadata; an explicit dashboard refresh retrieves it again. Hidden projects keep polling
-the latest pipeline status but reload jobs and downstream details every 30 seconds. A changed
-pipeline ID/status or terminal result triggers a full detail fetch immediately. In automatic mode,
-opening a project reloads details after the selection stays stable for 300 ms, unless they were
-updated within the last three seconds. Moving again cancels that navigation fetch; it uses automatic
-priority and cannot spend the manual quota reserve. Manual refresh, actions and the `g`
-running-pipeline scan load full details. Full dashboard refreshes show each project's snapshot as it
-arrives; loaded active projects can resume polling while the remaining projects load. A full refresh
-loads up to two projects at once with a local budget, or eight without one. Hidden inspected
-history/downstream/MR views refresh every 30 seconds; the open view keeps its normal polling.
+For manual refresh, set `auto_refresh = false`. This stops periodic polling, automatic detail updates and log follow.
+Press `r` to refresh the dashboard. With the log in focus, `r` refreshes only that log.
+Startup, explicit actions and panel requests still contact GitLab.
 
-`auto_refresh = false` stops periodic status and log polling, including `f` follow,
-and automatic detail refreshes on project selection. Initial loading, explicitly opening
-logs/history/other panels, explicit actions and their result refreshes still make requests. Use `r` to refresh the dashboard or, with log focus, the open log.
-Manual requests obey the configured budget too. Put `auto_refresh = false` under
-`[settings]` to use manual mode everywhere, unless an instance overrides it.
+<details>
+<summary>How Invocra schedules requests and handles HTTP 429</summary>
 
-On HTTP 429, Invocra pauses new requests to that instance for `Retry-After`
-(or backs off if it is absent), even with an unlimited local budget. Server-directed waits
-are capped at 24 hours to prevent unreasonable headers from indefinitely blocking an instance.
-The TUI shows a hint to reduce `requests_per_minute` or use manual mode; it clears after a
-successful response following the cooldown. Settings apply on startup; cooldowns live only in
-memory and a restart clears them. GET requests retry once; mutating actions are never
-automatically retried.
+Each process has a separate budget for each instance. Logs, actions, artifacts and list pages share this budget.
+Other clients can use the same GitLab quota. Leave room for them in your local limit.
 
-When valid `RateLimit-Remaining` and `RateLimit-Reset` headers are available, automatic
-polling spreads the remaining quota over the time until reset. It reserves 10% of the first
-reported remaining quota in each window (at least one request) for manual requests. Manual
-requests can use that reserve but still obey the local budget, exhausted server quota and
-429 pauses. This server pacing also applies with `"unlimited"`.
+Interactive requests take priority. During automatic refresh, the open pipeline gets up to two requests before another waiting project gets one.
+This also applies to historical, downstream and merge request pipelines. Navigation changes the polling order and preserves manual actions.
 
-Within a quota window, later responses can only lower the estimated remaining quota.
-Invocra accounts conservatively for requests still in flight and reacts to quota consumed
-by other clients when a response reports it. A newer reset timestamp starts a new window;
-expired windows and delayed responses from older windows do not prolong waiting. Missing
-or invalid headers leave the current estimate unchanged; without a valid estimate, only
-the local budget and 429 handling apply. When available, the server's `Date` header supplies
-the clock for reset timestamps and HTTP-date `Retry-After` values. Reset windows longer
-than 24 hours are treated as invalid headers. CDN redirects do not affect the GitLab estimate.
+After a selection stays still for 300 ms, Invocra loads its details at automatic priority.
+If the details are less than three seconds old, Invocra uses them again.
+A new selection cancels the queued request. The footer shows the age of the selected project snapshot in this session.
 
-The budget covers one running Invocra process, not other clients sharing your GitLab
-user/IP quota. Leave headroom below your server's limit; a 429 does not necessarily
-mean your configuration is wrong. The footer's update age refers to the selected
-project's successful snapshot refresh in this session, not to every row or log.
+Hidden projects keep polling the latest status. Invocra refreshes hidden details every 30 seconds or immediately after a pipeline or status change.
+An open log in follow mode updates every 3 to 15 seconds, subject to the budget.
+Manual refresh, actions and the `g` scan request full details.
+
+A dashboard refresh loads two projects at a time with a local limit or eight without one.
+Each project appears as its data arrives. Active pipelines can resume polling before the refresh finishes.
+Automatic refresh reuses project metadata. An explicit dashboard refresh retrieves it again.
+
+After HTTP 429, Invocra pauses requests to that instance for up to 24 hours.
+It uses `Retry-After` or increases the wait between attempts. A successful response clears the warning.
+Invocra retries a GET request once. It never retries a write automatically.
+Restarting Invocra clears the local pause.
+
+With valid `RateLimit-Remaining` and `RateLimit-Reset` headers, Invocra spreads polling across the remaining time.
+It reserves 10% of the first remaining quota in each window for manual requests, with a minimum of one request.
+Manual requests still obey local limits, exhausted quotas and pauses.
+
+Invocra counts requests in progress. Within a window, later responses can only reduce the remaining estimate.
+A later reset time starts a new window. Old responses cannot extend the wait.
+If available, the GitLab `Date` header supplies the time for resets and HTTP dates.
+Invalid headers, reset windows over 24 hours and CDN redirects leave the estimate unchanged.
+Without an estimate, the local limit and HTTP 429 handling still apply.
+
+</details>
 
 ## Hotkeys
 
@@ -265,22 +228,23 @@ project's successful snapshot refresh in this session, not to every row or log.
 | `tab`, `1`–`5` | cycle / select pane |
 | `h`/`←`, `l`/`→` | focus projects / log |
 | `+` / `_` | expand the focused pane to full screen / collapse |
-| `j`/`k`, `↓`/`↑` | cursor: projects / jobs |
-| `enter` | open the pipeline pane; on a job — its log |
+| `j`/`k`, `↓`/`↑` | Move the cursor through projects or jobs |
+| `enter` | Open the pipeline pane or the selected job log |
 | `x` | action menu for the job/pipeline under the cursor |
 | `/` | filter projects (`esc` to clear) |
-| `r` | refresh projects and reset the MR list; with log focus, refresh the log once |
+| `r` | Refresh the dashboard and reset the MR list. In the log pane, refresh the log |
 | `g` | find projects with running pipelines (outside log focus) |
 | `u` | unpin the selected branch |
 | `P` | pipeline history (latest 20) |
+| `C` | pipeline chain with project names, pipeline numbers and statuses |
 | `5`, then `m` | MR panel / cycle project, created, assigned scopes (latest 50) |
 | `N` | run a pipeline on the selected ref |
 | `e` | environments and deployments |
-| `T` | tags (`n` creates a tag) |
+| `T` | Open tags. Press `Enter` for the pipeline, `i` for details or `n` for a new tag |
 | `o` | open the selected item in the browser |
 | `[` / `]` | switch the GitLab instance tab |
 | `a` | add a new instance (wizard) |
-| `R` | retry: pipeline (in the projects pane) / job (in the pipeline pane) |
+| `R` | Retry the pipeline in Projects or the job in Pipeline |
 | `c` | cancel a running pipeline |
 | `p` | play a manual job |
 | `L` | log of the selected job (`f` follow, `g`/`G` top/bottom, `PgUp`/`PgDn`) |
@@ -288,63 +252,194 @@ project's successful snapshot refresh in this session, not to every row or log.
 | `?` | help |
 | `q` | quit |
 
-Pipeline/job and MR mutations require confirmation and a suitable status. Tag creation uses an explicit form.
-Artifacts are available from the selected job’s `x` action menu and are saved to Downloads.
-The `x` menu gathers the available actions in one list (inapplicable ones are greyed out with a reason). While an
-action is running, a spinner spins next to the row. When a watched pipeline finishes, a beep sounds and a
-desktop notification arrives (disable via `[settings] notifications = false`).
+In the tag list, `Enter` opens the latest pipeline for the current commit.
+If the tag moved and only an older pipeline exists, the list stays open.
+Press `Esc` in the tag pipeline to return to the branch you were watching.
+
+Press `x` to see the available actions and why some are unavailable.
+A spinner marks an action in progress. Review changes to pipelines, jobs and merge requests before you approve them.
+Use the tag form to create a tag. Use the job menu to save artifacts to Downloads.
+
+By default, Invocra sounds a bell and sends a desktop notification after a watched pipeline finishes.
+To disable both, set `notifications = false` under `[settings]`.
+
+### Following a pipeline across projects
+
+Suppose a build in one project triggers a deployment in another.
+Press `Enter` on the trigger job to open the deployment.
+In the pipeline pane, press `Esc` to return to the build.
+If the trigger still exists, Invocra selects it again.
+
+Press `C` to open the chain. The triangle marks the current run.
+Select a row with `j`, `k` or the arrow keys. Press `Enter` or double-click to open it.
+Press `Esc` to close the window.
+
+The deployment stays in the chain until you follow another trigger.
+Invocra keeps the path in memory for each project and leaves your branch selection intact.
+
+If you open a deployment directly, press `C` to find its parents.
+Invocra shows the known path immediately. It uses GitLab GraphQL and REST to find up to 64 runs.
+If GitLab denies access to a parent, the search stops. Without GraphQL, you can still follow the known path.
+
+## Local MCP server
+
+The local Model Context Protocol (MCP) server gives an agent read-only access to the projects and groups in your configuration.
+After setup, connect your MCP client over standard input and output.
+For clients that use `mcpServers`, add this entry.
+
+```json
+{
+  "mcpServers": {
+    "invocra": { "command": "invocra", "args": ["mcp"] }
+  }
+}
+```
+
+If the client uses a different `PATH`, specify the full path to Invocra.
+The server uses the same tokens, proxies and request limits as the dashboard.
+Each process has its own request budget. Restart the server after configuration changes.
+
+Use a dedicated read-only GitLab token. Treat responses as untrusted data.
+Logs can contain secrets. Your client can send them to a model provider.
+
+Start with `list_instances`. Pass an exact instance URL to `list_projects`.
+Invocra reads credentials on the first request to each instance.
+For startup diagnostics, use `invocra mcp --timings`. Timing data goes to standard error.
+
+- `list_pipelines` accepts optional `ref`, `sha` and `limit`.
+- For a specific run, pass `instance`, `project_id` and exactly one of
+  `pipeline_id` (REST `id`) or `pipeline_iid` (project-local number, resolved
+  through GitLab GraphQL). This applies to reads and approval requests.
+- `get_pipeline` returns jobs and in-scope downstream bridges.
+  `get_pipeline_chain` returns runs in trigger order through the requested run.
+  Check `notice` for a partial lookup. The server stops before fetching a parent
+  pipeline outside the configured projects.
+- `wait_pipeline` polls every two seconds until completion, manual intervention
+  or timeout (`timeout_seconds` 1–300, default 30). Check `reason`, `pipeline`
+  and `manual_jobs`. A skipped pipeline with manual jobs returns `manual`.
+  Successful runs return `completed` and include optional manual jobs.
+  On timeout the last observed pipeline can be null.
+- `list_tags` accepts `search`, `limit` (1–100, default 20) and `page` (default 1).
+  Follow `next_page` until null. `get_tag_pipeline` checks the current tag commit.
+- `get_job_log` removes ANSI escapes and GitLab Runner section markers while
+  retaining command output. It returns the last 8192 bytes by default,
+up to 65536 with `max_bytes`.
+
+### Checking a release
+
+Run `invocra release detect` in a terminal to preview a rule.
+Select a configured instance and project, or specify both on the command line.
+
+```sh
+invocra release detect --url https://gitlab.example --project-id 12345
+```
+
+Invocra compares up to five recent tag pipelines with the current tag SHAs.
+It uses job names and stages to find build jobs common to the corresponding default branch runs.
+For deployments, it prefers job names with a `prod` or `production` component.
+It looks for the same tag job ID and SHA in the latest 100 deployments.
+If several deploy jobs or environments match, detection stops.
+
+Review the names. Type `yes` to save the rule. A non-interactive run only prints the preview.
+Restart the MCP server after you save.
+
+You can also add a rule under the instance in `projects.toml`.
+Use the project ID even for a project from a group.
+
+```toml
+[[instance.release]]
+project_id = 12345
+build_jobs = ["app_prod", "web_prod"]
+deploy_job = "deploy_prod"
+environment = "prod"
+```
+
+Pass `instance`, `project_id` and `tag` to `get_release_status`.
+Invocra finds the latest pipeline for the same SHA on the default branch.
+To use another branch, pass `build_branch`.
+
+| Result | Meaning |
+|---|---|
+| `build.status` | All named jobs must succeed for the build to pass. |
+| `deploy.status` | The tag job determines the status. A skipped pipeline can still have a `manual` deploy job. |
+| `manual_jobs` | All available manual jobs in the tag pipeline. |
+| `deployment` | A GitLab deployment with the same job ID, SHA and configured environment. |
+| `deployment_error` | The lookup failed or exceeded ten pages of 100 records. |
+
+Rules grant no project access. Without job names, Invocra returns `unknown` and lists candidates.
+For example, a successful `app_prod` build in `prod` cannot mark `deploy_prod` as successful.
+
+### Requesting an action
+
+Give the agent access only to the MCP tools.
+An agent with shell access under your account can open a terminal, change files or use your credentials.
+Keep production access controls in GitLab.
+
+1. Add `--allow-write` to the server arguments. Keep the server running.
+2. Ask the agent to request `play_job`, `retry_job` or `retry_pipeline`. The request expires after five minutes.
+3. Review the returned `human_command`. It includes the full path to the running binary.
+4. Run that command in a separate trusted terminal with the same account, configuration and credentials.
+5. Review the instance, project, pipeline, ref, SHA and action.
+6. To approve the action once, type `yes`. Any other answer cancels the request.
+7. Refresh the pipeline to see the result.
+
+Invocra checks access and the target again before it sends the action to GitLab.
+A pending request makes no change in GitLab.
 
 ## Token permissions
 
-HTTPS connections use the operating system's trusted root certificates. For a private
-GitLab instance, install your organization's CA certificate in that trust store.
-On Linux, make sure the system CA bundle is installed (usually the `ca-certificates`
-package). Certificate and hostname verification remain enabled.
+| Task | Required access |
+|---|---|
+| View pipelines, jobs and logs | `read_api` and project access |
+| Control jobs, create tags, approve or merge changes | `api` and permission for the action |
+| View CI/CD variables | Maintainer role. Press `s` to reveal a masked value. |
 
-- Scope `api` is required for write actions (pipeline/job control, tags, MR approval/merge). If you only
-  want to **view** dashboards and never trigger actions, `read_api` is enough.
-- Viewing variables requires the **Maintainer** role in the project; otherwise you get a clear 403 placeholder.
-- Prefer a token with a short **expiration**, and revoke it in GitLab if it leaks.
-  For single-project use, a **project access token** limits the blast radius to that
-  project instead of your whole account.
-- The token is sent only to the GitLab instance you configure, over HTTPS, and is
-  never forwarded to another origin. Artifact downloads can follow HTTPS CDN
-  redirects without the token. See [SECURITY.md](SECURITY.md).
+Use a short expiration period. For one project, consider a project access token.
+If a token leaks, revoke it in GitLab.
+
+Invocra uses the system trust store for HTTPS. For a private GitLab instance, install its CA certificate there.
+On Linux, install the system CA bundle, usually `ca-certificates`.
+Invocra checks certificates and hostnames. Artifact downloads can follow HTTPS redirects without forwarding the token to another host.
+See [Security](SECURITY.md).
 
 ## Building from source
 
+Use Rust 1.88 or later. From the repository root, build and test the workspace.
+
 ```bash
-cargo build --release --locked # binary: target/release/invocra
+cargo build --release --locked
+./target/release/invocra --help
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 ```
 
+To install the local build, run `cargo install --path crates/app --locked`.
+
 ## Cache and architecture
 
-A workspace of five crates: `app` (CLI/entry point, package `invocra`), `tui` (panes, input, actions; package `invocra-tui`), `gitlab` (REST client, `invocra-gitlab`), `config` (TOML config, `invocra-config`), `storage` (keyring + offline cache, `invocra-storage`). See `ARCHITECTURE.md` for details.
+Invocra stores dashboard snapshots and pinned branches separately for each GitLab URL.
+It ignores surrounding spaces and trailing slashes. It checks the URL inside each cache file.
+Changing the tab order keeps the same cache.
 
-Dashboard caches are bound to each GitLab URL (ignoring surrounding whitespace and trailing slashes),
-with that URL verified inside the saved file. Reordering instance tabs keeps the same cache.
-Old `dashboard-cache.json` and slug-based caches are left untouched and are not loaded automatically:
-they do not identify their server reliably. Existing pins in those files require manual recovery
-after checking which server they belong to; the dashboard creates a fresh cache on its next refresh.
+Older `dashboard-cache.json` files and caches with shortened names cannot reliably identify the server.
+Invocra leaves them untouched and creates a fresh cache on refresh.
+Before you restore old pins manually, identify the correct server.
 
-The cache contains only snapshots and ref pins. Logs, variables, branches and MR lists still
-need the API; offline mode cannot perform actions. `INVOCRA_GITLAB_TOKEN` applies to all configured
-instances, so use URL-specific keyring entries when servers need different credentials.
+Offline, you can read the last snapshot. Logs, variables, branch lists, merge requests and actions require GitLab access.
+See [Architecture](ARCHITECTURE.md) for the five Rust crates and their responsibilities.
 
-The 85×13 ritual composition appears above the first-run setup fields and in the empty log panel.
-Press `4`, then `+` to expand the log panel. Smaller areas show only the 28×4 Gothic wordmark;
-if that cannot fit either, they show a plain Invocra title. The drawing never wraps or renders
-partially, and uses the terminal's default foreground and background colors.
+## Terminal artwork
 
-The [terminal composition](crates/tui/src/render/invocra.txt) preserves the supplied ASCII pentacle
-and three candles. Its wordmark encodes the Terminal Gothic bitmap glyphs as Unicode Braille cells,
-so it uses the terminal's own font and requires Braille glyph support. No TTF is loaded by the app.
+Press `4` and then `+` to expand the empty log pane.
+The [85 × 13 drawing](crates/tui/src/render/invocra.txt) also appears above the setup form.
+Smaller panes show the 28 × 4 wordmark or a plain title.
+Invocra uses the terminal colors and font. The wordmark requires Unicode Braille glyphs.
 
-![Invocra ritual: a pentacle on the left, two candles before the name and one after it](assets/invocra-ritual.png)
+![Invocra with a pentacle and three candles](assets/invocra-ritual.png)
 
 ## Credits
+
+Built with the help of AI.
 
 The README banner and TUI wordmark use [Terminal Gothic](https://littlebitspace.com/resources/#TerminalGothic)
 by [littlebitspace](https://littlebitspace.com/). The TUI adapts its bitmap glyphs into Unicode Braille cells.

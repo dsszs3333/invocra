@@ -85,6 +85,9 @@ fn project_response(project: &Value, endpoint: &[&str], url: &reqwest::Url) -> O
         [] => Some(project["project"].clone()),
         ["repository", "branches"] => Some(project["branches"].clone()),
         ["repository", "tags"] => Some(project["tags"].clone()),
+        ["repository", "tags", name] => rows(&project["tags"])
+            .find(|tag| tag["name"] == *name)
+            .map(|tag| json!({"commit": {"id": tag["target"]}})),
         ["variables"] => Some(project["variables"].clone()),
         ["environments"] => Some(project["environments"].clone()),
         ["environments", id] => by_id(&project["environments"], id, "id"),
@@ -108,10 +111,12 @@ fn pipelines(project: &Value, url: &reqwest::Url) -> Value {
     };
     let ref_ = query("ref");
     let status = query("status");
+    let sha = query("sha");
     let limit = query("per_page").and_then(|n| n.parse().ok()).unwrap_or(20);
     Value::Array(
         rows(&project["pipelines"])
             .filter(|p| ref_.as_ref().is_none_or(|r| p["ref"] == *r))
+            .filter(|p| sha.as_ref().is_none_or(|s| p["sha"] == *s))
             .filter(|p| status.as_ref().is_none_or(|s| p["status"] == *s))
             .take(limit)
             .cloned()
@@ -133,7 +138,11 @@ mod tests {
             let id = project.id;
             assert_eq!(client.get_project(id).await.expect("project").id, id);
             assert_eq!(client.list_branches(id).await.expect("branches").len(), 3);
-            assert_eq!(client.list_tags(id).await.expect("tags").len(), 2);
+            let tags = client.list_tags(id).await.expect("tags");
+            assert_eq!(tags.len(), 2);
+            let name = &tags[0].name;
+            let pipeline = client.get_tag_pipeline(id, name).await.unwrap().unwrap();
+            assert_eq!(pipeline.ref_.as_ref(), Some(name));
             assert_eq!(
                 client
                     .list_environments(id)
