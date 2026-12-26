@@ -37,9 +37,12 @@ enum Commands {
     Release(ReleaseCommand),
     /// Serve configured GitLab projects over MCP on stdin/stdout.
     Mcp {
-        /// Allow requests for actions. Each requires separate terminal approval.
+        /// Enable writes with terminal approval except for actions allowed by project rules.
         #[arg(long)]
         allow_write: bool,
+        /// Execute all supported writes immediately, including deployments, without approval.
+        #[arg(long)]
+        yolo: bool,
         /// Report startup and first connection timings on stderr.
         #[arg(long)]
         timings: bool,
@@ -134,7 +137,7 @@ async fn run() -> Result<()> {
             ConfigSubcommand::Path => print_config_path()?,
             ConfigSubcommand::Discover { url } => discover_projects(url).await?,
         },
-        Some(Commands::Mcp { allow_write, timings }) => mcp::serve(allow_write, timings).await?,
+        Some(Commands::Mcp { allow_write, yolo, timings }) => mcp::serve(allow_write || yolo, yolo, timings).await?,
         Some(Commands::Approve { id }) => mcp::approve(&id).await?,
         Some(Commands::Release(ReleaseCommand::Detect { url, project_id })) =>
             mcp::detect(url, project_id).await?,
@@ -360,6 +363,7 @@ async fn discover_projects(url: Option<String>) -> Result<()> {
     config::upsert_instance(
         &mut config,
         InstanceConfig {
+            mcp: Vec::new(),
             releases: Vec::new(),
             requests,
             url: target_url.clone(),
@@ -394,6 +398,8 @@ async fn launch_tui() -> Result<()> {
                         config.requests_for(&instance.url).automatic(),
                     );
                 runtimes.push(tui::InstanceRuntime {
+                    proxy: instance.proxy.clone(),
+                    releases: instance.releases.clone(),
                     request_overrides: instance.requests,
                     url: instance.url.clone(),
                     client,
@@ -428,7 +434,7 @@ async fn launch_setup(mut config: AppConfig, replace_sample: bool) -> Result<()>
         .instances
         .first()
         .map(|instance| instance.url.clone());
-    let Some(mut instances) = tui::run_onboarding(default_url).await? else {
+    let Some(mut instances) = tui::run_onboarding(default_url, &config).await? else {
         println!("Setup cancelled. Run `invocra setup` to retry.");
         return Ok(());
     };
@@ -436,6 +442,8 @@ async fn launch_setup(mut config: AppConfig, replace_sample: bool) -> Result<()>
     save_config(&config)?;
     for rt in &mut instances {
         let requests = config.requests_for(&rt.url);
+        rt.releases = config.instances.iter().find(|i| i.url == rt.url)
+            .map(|i| i.releases.clone()).unwrap_or_default();
         rt.request_overrides = config.request_overrides_for(&rt.url);
         rt.client = rt
             .client
@@ -455,10 +463,11 @@ fn merge_setup_instances(
     }
     for rt in instances {
         let instance = InstanceConfig {
+            mcp: Vec::new(),
             releases: Vec::new(),
             requests: config.request_overrides_for(&rt.url),
             url: rt.url.clone(),
-            proxy: config.proxy_for(&rt.url),
+            proxy: rt.proxy.clone(),
             allow_insecure_http: config.allow_insecure_http_for(&rt.url),
             projects: rt.sources.projects.clone(),
             groups: rt.sources.groups.clone(),
@@ -513,6 +522,7 @@ mod tests {
     fn discovery_url_enforces_instance_transport_policy_before_loading_token() {
         let mut cfg = config::AppConfig {
             instances: vec![config::InstanceConfig {
+                mcp: Vec::new(),
                 releases: Vec::new(),
                 requests: Default::default(),
                 url: "http://git.example".into(),
@@ -537,6 +547,7 @@ mod tests {
     #[test]
     fn explicit_setup_updates_one_instance_without_losing_others() {
         let make = |url: &str| config::InstanceConfig {
+            mcp: Vec::new(),
             releases: Vec::new(),
             requests: Default::default(),
             url: url.into(),
@@ -561,6 +572,8 @@ mod tests {
         let original_policy = cfg.instances[0].requests;
         let second = cfg.instances[1].clone();
         let selected = [tui::InstanceRuntime {
+            proxy: cfg.proxy_for("https://first.example"),
+            releases: Vec::new(),
             request_overrides: Default::default(),
             url: "https://first.example".into(),
             client: gitlab::GitLabClient::new("https://first.example", "test", None)

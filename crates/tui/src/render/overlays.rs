@@ -5,32 +5,67 @@ use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Table
 use ratatui::Frame;
 
 use super::util::{
+    fit, status_text, status_width, width,
     centered_rect, format_duration, format_timestamp, panel_block, spinner_frame, status_color,
     status_icon,
 };
 use crate::actions::Action;
 use crate::state::{
     ActionMenuState, AppState, CreateTagForm, EnvironmentsViewState, Focus, LogViewState,
-    PipelinesViewState, ScreenMode, TagsViewState, ValueViewState, VariablesViewState,
+    PipelinesViewState, TagsViewState, ValueViewState, VariablesViewState,
 };
 
-pub(super) fn render_confirm(frame: &mut Frame, action: &Action) {
-    let area = centered_rect(50, Constraint::Percentage(20), frame.area());
+fn review_window(frame: &mut Frame, title: &str, keys: &str, lines: Vec<Line<'_>>, scroll: u16) {
+    let term = frame.area();
+    let width = term.width.min(84);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let count = u16::try_from(text.line_count(width.saturating_sub(2))).unwrap_or(u16::MAX);
+    let height = term.height.min(count.saturating_add(2));
+    let area = Rect::new((term.width - width) / 2, (term.height - height) / 2, width, height);
+    let max = count.saturating_sub(height.saturating_sub(2));
+    let hint = if max > 0 { " · ↑↓" } else { "" };
+    let block = Block::bordered().title(title).title_bottom(format!(" {keys}{hint} "));
     frame.render_widget(Clear, area);
+    frame.render_widget(text.scroll((scroll.min(max), 0)).block(block), area);
+}
 
-    let block = Block::default().title("Confirm").borders(Borders::ALL);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+pub(super) fn render_builds(frame: &mut Frame, state: &AppState) {
+    let Some(build) = &state.release.build else { return };
+    let lines = build.result.details.iter().map(|s| Line::from(s.as_str())).collect();
+    review_window(frame, &format!(" Builds · {} ", build.result.status), "Esc back", lines, state.release.scroll);
+}
 
-    let lines = vec![
-        Line::from(Span::styled(
-            action.describe(),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from("y / Enter confirm    n / Esc cancel"),
-    ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+pub(super) fn render_confirm(frame: &mut Frame, state: &AppState, action: &Action) {
+    let mut keys = "y / Enter confirm    n / Esc cancel";
+    let mut lines = vec![];
+    if let Some(r) = &state.release.review {
+        if let Some(reason) = &r.warning {
+            lines.push(Line::styled(format!("Warning · {reason}"), Style::default().fg(Color::Yellow)));
+            keys = "y confirm    n / Esc cancel";
+        }
+        if let Some(error) = &r.blocked {
+            lines.push(Line::styled(error.as_str(), Style::default().fg(Color::Red)));
+        }
+        if !r.accepts(true) { keys = "Esc cancel"; }
+        let target = match action {
+            Action::RetryPipeline { .. } => "Retry pipeline".into(),
+            Action::CancelPipeline { .. } => "Cancel pipeline".into(),
+            Action::PlayJob { job_id, .. } | Action::RetryJob { job_id, .. } =>
+                format!("{} (ID {job_id})", action.describe()),
+            _ => action.describe(),
+        };
+        lines.push(Line::styled(target, Style::default().add_modifier(Modifier::BOLD)));
+        lines.push(Line::from(format!("Project      {}", r.project)));
+        lines.push(Line::from(format!("Environment  {}", r.environment.as_deref().unwrap_or("Unknown"))));
+        let kind = if r.tag { "Tag" } else { "Ref" };
+        let name = if r.reference.is_empty() { "Unknown" } else { &r.reference };
+        lines.push(Line::from(format!("{kind:<13}{name}")));
+        lines.push(Line::from(format!("SHA          {}", r.sha.as_deref().unwrap_or("Unknown"))));
+        lines.push(Line::from(format!("Pipeline     {}", r.number)));
+    } else {
+        lines.push(Line::from(action.describe()));
+    }
+    review_window(frame, " Confirm ", keys, lines, state.release.scroll);
 }
 
 /// Renders the persistent right-hand log panel. Shows the open job's trace, or a hint when no
@@ -311,7 +346,7 @@ pub(crate) fn pipelines_body(term_area: Rect, view: &PipelinesViewState) -> Opti
     if view.loading || view.error.is_some() || view.pipelines.is_empty() {
         return None;
     }
-    let inner = centered_rect(70, Constraint::Percentage(60), term_area).inner(Margin::new(1, 1));
+    let inner = list_area(term_area).inner(Margin::new(1, 1));
     let body = Rect {
         y: inner.y.saturating_add(1),
         height: inner.height.saturating_sub(1),
@@ -321,7 +356,7 @@ pub(crate) fn pipelines_body(term_area: Rect, view: &PipelinesViewState) -> Opti
 }
 
 pub(super) fn render_tags(frame: &mut Frame, view: &TagsViewState) {
-    let area = centered_rect(70, Constraint::Percentage(60), frame.area());
+    let area = list_area(frame.area());
     frame.render_widget(Clear, area);
 
     let title = match &view.ref_ {
@@ -345,34 +380,27 @@ pub(super) fn render_tags(frame: &mut Frame, view: &TagsViewState) {
             inner,
         );
     } else if view.tags.is_empty() {
-        let (_, footer_area) = tags_chunks(inner);
+        let (_, footer_area) = tags_chunks(inner, view);
         frame.render_widget(Paragraph::new("No tags yet"), inner);
         render_tags_footer(frame, footer_area, view);
     } else {
-        let (table_area, footer_area) = tags_chunks(inner);
+        let (table_area, footer_area) = tags_chunks(inner, view);
+        let preferred = view.tags.iter().map(|t| width(&t.name)).max().unwrap_or(0).clamp(12, 48);
+        let (mut widths, mut name_room) = super::util::columns(table_area.width, &[0], &[8], preferred);
+        if name_room >= preferred + 17 {
+            name_room = preferred;
+            widths[0] = Constraint::Length(preferred);
+            widths.push(Constraint::Min(1));
+        }
         let rows = view.tags.iter().map(|tag| {
             Row::new([
-                Cell::from(tag.name.clone()),
-                Cell::from(tag.message.clone().unwrap_or_default()),
-                Cell::from(
-                    tag.target
-                        .as_deref()
-                        .unwrap_or("-")
-                        .chars()
-                        .take(8)
-                        .collect::<String>(),
-                ),
+                Cell::from(fit(&tag.name, name_room)),
+                Cell::from(tag.target.as_deref().unwrap_or("-").chars().take(8).collect::<String>()),
+                Cell::from(tag.message.as_deref().unwrap_or_default()),
             ])
         });
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Min(16),
-                Constraint::Min(20),
-                Constraint::Length(10),
-            ],
-        )
-        .header(Row::new(["Tag", "Message", "Target"]))
+        let table = Table::new(rows, widths)
+        .header(Row::new(["Tag", "Target", "Message"]))
         .row_highlight_style(Style::default().bg(Color::Blue).fg(Color::Black));
 
         let mut table_state = TableState::default();
@@ -400,21 +428,29 @@ pub(super) fn render_tags(frame: &mut Frame, view: &TagsViewState) {
 
 /// Splits the tags overlay interior into (table, footer with key hints). Shared between the renderer
 /// and mouse hit-testing so the clickable rows match what's drawn.
-fn tags_chunks(inner: Rect) -> (Rect, Rect) {
+fn tags_chunks(inner: Rect, view: &TagsViewState) -> (Rect, Rect) {
+    let count = tag_note(view).wrap(Wrap { trim: true }).line_count(inner.width);
+    let lines = u16::try_from(count).unwrap_or(1).clamp(1, inner.height.saturating_sub(4).max(1));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(2)])
+        .constraints([Constraint::Min(3), Constraint::Length(1 + lines)])
         .split(inner);
     (chunks[0], chunks[1])
 }
 
-/// Key hints below the tags table, mirroring the variables overlay footer.
+fn tag_note(view: &TagsViewState) -> Paragraph<'_> {
+    let text = if view.loading { "Loading pipeline..." } else {
+        view.error.as_deref().or_else(|| view.tags.get(view.selected).map(|t| t.name.as_str())).unwrap_or("")
+    };
+    Paragraph::new(text)
+}
+
 fn render_tags_footer(frame: &mut Frame, area: Rect, view: &TagsViewState) {
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .title("Enter pipeline · i info · n new tag · q back");
-    let message = if view.loading { "Loading pipeline..." } else { view.error.as_deref().unwrap_or("") };
-    frame.render_widget(Paragraph::new(message).block(block).style(Style::default().fg(Color::Yellow)), area);
+    let keys = if area.width < 45 { "Enter open · i info · n new · Esc" }
+        else { "Enter pipeline · i info · n new tag · q back" };
+    let block = Block::default().borders(Borders::TOP).title(keys);
+    let color = if view.error.is_some() { Color::Yellow } else { Color::Cyan };
+    frame.render_widget(tag_note(view).wrap(Wrap { trim: true }).block(block).style(Style::default().fg(color)), area);
 }
 
 /// On-screen rows the tags table occupies (below its header) and how many are visible, or `None`
@@ -423,8 +459,8 @@ pub(crate) fn tags_body(term_area: Rect, view: &TagsViewState) -> Option<(Rect, 
     if view.loading || view.tags.is_empty() || !view.in_list_mode() {
         return None;
     }
-    let inner = centered_rect(70, Constraint::Percentage(60), term_area).inner(Margin::new(1, 1));
-    let (table_area, _) = tags_chunks(inner);
+    let inner = list_area(term_area).inner(Margin::new(1, 1));
+    let (table_area, _) = tags_chunks(inner, view);
     let body = Rect {
         y: table_area.y.saturating_add(1),
         height: table_area.height.saturating_sub(1),
@@ -517,18 +553,13 @@ fn render_create_tag_form(frame: &mut Frame, form: &CreateTagForm) {
 /// there's nothing selectable. Mirrors the scroll math in `render_job_log` so mouse selection maps
 /// clicks to the same lines the user sees.
 pub(crate) fn log_body(
-    term_area: Rect,
-    focus: Focus,
-    mode: ScreenMode,
-    hint: bool,
+    log: Rect,
     view: &LogViewState,
 ) -> Option<(Rect, usize)> {
     if view.error.is_some() || view.lines.is_empty() {
         return None;
     }
-    let inner = super::panel_areas(term_area, focus, mode, hint)
-        .log
-        .inner(Margin::new(1, 1));
+    let inner = log.inner(Margin::new(1, 1));
     let height = usize::from(inner.height);
     let max_offset = view.lines.len().saturating_sub(height);
     let offset = if view.follow {
@@ -783,8 +814,12 @@ pub(super) fn render_environments(frame: &mut Frame, view: &EnvironmentsViewStat
     );
 }
 
+fn list_area(term: Rect) -> Rect {
+    centered_rect(if term.width < 80 { 100 } else { 80 }, Constraint::Percentage(60), term)
+}
+
 pub(super) fn render_pipelines(frame: &mut Frame, view: &PipelinesViewState) {
-    let area = centered_rect(70, Constraint::Percentage(60), frame.area());
+    let area = list_area(frame.area());
     frame.render_widget(Clear, area);
 
     let title = match &view.ref_ {
@@ -816,6 +851,10 @@ pub(super) fn render_pipelines(frame: &mut Frame, view: &PipelinesViewState) {
         return;
     }
 
+    let number = view.pipelines.iter().map(|p| width(&format!("#{}", p.iid.unwrap_or(p.id))))
+        .max().unwrap_or(3).max(if inner.width > 48 { 8 } else { 3 });
+    let status = status_width(view.pipelines.iter().map(|p| &p.status), inner.width.saturating_sub(number + 12).max(9));
+    let (widths, ref_room) = super::util::columns(inner.width, &[number, status, 0], &[22, 8], 18);
     let rows = view.pipelines.iter().map(|pipeline| {
         let started = pipeline
             .created_at
@@ -826,34 +865,15 @@ pub(super) fn render_pipelines(frame: &mut Frame, view: &PipelinesViewState) {
             .map_or_else(|| "-".into(), format_duration);
         Row::new([
             Cell::from(format!("#{}", pipeline.iid.unwrap_or(pipeline.id))),
-            Cell::from(format!(
-                "{} {}",
-                status_icon(&pipeline.status),
-                pipeline.status
-            ))
-            .style(Style::default().fg(status_color(&pipeline.status))),
-            Cell::from(pipeline.ref_.as_deref().unwrap_or("-").to_owned()),
+            Cell::from(status_text(&pipeline.status, status_icon(&pipeline.status), status))
+                .style(Style::default().fg(status_color(&pipeline.status))),
+            Cell::from(fit(pipeline.ref_.as_deref().unwrap_or("-"), ref_room)),
             Cell::from(started),
             Cell::from(duration),
         ])
     });
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(8),
-            Constraint::Length(14),
-            Constraint::Min(12),
-            Constraint::Length(22),
-            Constraint::Length(8),
-        ],
-    )
-    .header(Row::new([
-        "Pipeline",
-        "Status",
-        "Ref",
-        "Started (UTC)",
-        "Time",
-    ]))
+    let table = Table::new(rows, widths)
+    .header(Row::new([if number >= 8 { "Pipeline" } else { "#" }, "Status", "Ref", "Started (UTC)", "Time"]))
     .row_highlight_style(Style::default().bg(Color::Blue).fg(Color::Black));
 
     let mut table_state = TableState::default();
@@ -943,7 +963,7 @@ const HELP_ENTRIES: &[(&str, &str)] = &[
     ("esc", "back / clear filter"),
     ("r", "refresh projects (in log: refresh log once)"),
     ("g", "jump to a project with a running pipeline"),
-    ("a", "add a GitLab instance"),
+    ("a / A", "add instance / edit token and connection"),
     ("[ / ]", "switch GitLab instance tab"),
     ("N", "run new pipeline on the tracked branch"),
     ("x", "action menu for the focused job / pipeline"),
@@ -962,6 +982,8 @@ const HELP_ENTRIES: &[(&str, &str)] = &[
         "v",
         "show CI/CD variables (/ filter, s reveal, y copy, o open settings)",
     ),
+    ("I", "new issue from project, job or log"),
+    ("B", "build jobs for the tag commit on the default branch"),
     ("C", "pipeline chain (enter open, esc back to parent in panel)"),
     ("P", "browse pipeline history (enter view, esc latest)"),
     ("e", "environments / deployments (enter/o open URL)"),
@@ -975,44 +997,45 @@ const HELP_ENTRIES: &[(&str, &str)] = &[
     ("q", "quit"),
 ];
 
-fn chain_area(term: Rect, count: usize) -> Rect {
-    let height = u16::try_from(count).unwrap_or(u16::MAX).saturating_add(5);
-    let width = term.width.saturating_sub(4).min(100);
-    let mut area = centered_rect(100, Constraint::Length(height.min(term.height.saturating_sub(2))), term);
-    area.x += (term.width - width) / 2;
-    area.width = width;
-    area
+fn chain_layout(term: Rect, view: &crate::chain::ChainView) -> (Rect, Rect, Rect) {
+    let w = term.width.min(112);
+    let lines = view.runs.iter().map(|run| {
+        let detail = format!("{} · {}", run.project, run.pipeline.status);
+        Paragraph::new(detail).wrap(Wrap { trim: true }).line_count(w.saturating_sub(2))
+    }).max().unwrap_or(1);
+    let notice = if view.loading { Some("… Finding upstream pipelines…") } else { view.notice };
+    let extra = notice.map_or(0, |text| Paragraph::new(text).wrap(Wrap { trim: true }).line_count(w.saturating_sub(2)));
+    let footer = u16::try_from(lines + extra).unwrap_or(1).min(term.height.saturating_sub(5)) + 1;
+    let h = u16::try_from(view.runs.len()).unwrap_or(u16::MAX).saturating_add(3 + footer).min(term.height);
+    let area = Rect::new((term.width - w) / 2, (term.height - h) / 2, w, h);
+    let [table, info] = Layout::vertical([Constraint::Min(2), Constraint::Length(footer)])
+        .areas(area.inner(Margin::new(1, 1)));
+    (area, table, info)
 }
 
-pub(crate) fn chain_body(term: Rect, count: usize) -> Rect {
-    let area = chain_area(term, count).inner(Margin::new(1, 1));
-    Rect { y: area.y.saturating_add(1), height: area.height.saturating_sub(3), ..area }
+pub(crate) fn chain_body(term: Rect, view: &crate::chain::ChainView) -> Rect {
+    let (_, table, _) = chain_layout(term, view);
+    Rect { y: table.y.saturating_add(1), height: table.height.saturating_sub(1), ..table }
 }
 
 pub(super) fn render_chain(frame: &mut Frame, view: &crate::chain::ChainView) {
     let count = view.runs.len();
-    let area = chain_area(frame.area(), count);
+    let (area, table, info) = chain_layout(frame.area(), view);
     frame.render_widget(Clear, area);
+    let keys = if area.width < 40 { " j/k · Enter open · Esc back " } else { " j/k move · Enter open · Esc close " };
     let block = Block::bordered().title(format!(" Pipeline chain · {}/{} ", view.selected + 1, count))
-        .title_bottom(" j/k move · Enter open · Esc close ");
-    let inner = block.inner(area);
+        .title_bottom(keys);
     frame.render_widget(block, area);
-    let [table, info] = Layout::vertical([Constraint::Min(2), Constraint::Length(2)]).areas(inner);
-    let mut widths = vec![Constraint::Length(4), Constraint::Min(10), Constraint::Length(12), Constraint::Length(14)];
-    let mut labels = vec!["", "Project", "Pipeline", "Status"];
-    if table.width >= 70 {
-        widths.push(Constraint::Length(18));
-        labels.push("Ref");
-    }
-    if table.width >= 90 {
-        widths.push(Constraint::Length(9));
-        labels.push("Commit");
-    }
-    let reserved = widths.iter().map(|w| match w {
-        Constraint::Length(n) => usize::from(*n) + 1,
-        _ => 0,
-    }).sum::<usize>();
-    let project_width = usize::from(table.width).saturating_sub(reserved);
+    let number = view.runs.iter().map(|r| width(&format!("#{}", r.pipeline.iid.unwrap_or(r.pipeline.id))))
+        .max().unwrap_or(2).max(if table.width >= 60 { 8 } else { 3 });
+    let marker_width = if table.width >= 44 { 4 } else { 2 };
+    let available = table.width.saturating_sub(marker_width + number + 3);
+    let status = status_width(view.runs.iter().map(|r| &r.pipeline.status), available.saturating_sub(12).max(8));
+    let labels = ["", "Project", if number >= 8 { "Pipeline" } else { "#" }, "Status", "Ref", "Commit"];
+    let ref_width = view.runs.iter().filter_map(|r| r.pipeline.ref_.as_deref()).map(width).max().unwrap_or(0).clamp(4, 24);
+    let preferred = view.runs.iter().map(|r| width(&r.project)).max().unwrap_or(0).clamp(20, 42);
+    let (widths, project_width) = super::util::columns(table.width,
+        &[marker_width, 0, number, status], &[ref_width, 8], preferred);
     let rows = view.runs.iter().enumerate().map(|(i, run)| {
         let p = &run.pipeline;
         let marker = if view.current == i { "▶" } else { " " };
@@ -1022,36 +1045,33 @@ pub(super) fn render_chain(frame: &mut Frame, view: &crate::chain::ChainView) {
             _ if i + 1 == count => "└",
             _ => "├",
         };
-        let mut cells = vec![
-            Cell::from(format!("{marker} {link}─")).style(Style::default().fg(Color::Cyan)),
-            Cell::from(if Line::from(run.project.as_str()).width() > project_width {
-                run.project.rsplit('/').next().unwrap_or(&run.project)
-            } else {
-                &run.project
-            }),
+        let prefix = if marker_width == 4 { format!("{marker} {link}─") } else { format!("{marker}─") };
+        let name = if width(&run.project) > project_width {
+            run.project.rsplit('/').next().unwrap_or(&run.project)
+        } else { &run.project };
+        Row::new([
+            Cell::from(prefix).style(Style::default().fg(Color::Cyan)),
+            Cell::from(fit(name, project_width)),
             Cell::from(format!("#{}", p.iid.unwrap_or(p.id))),
-            Cell::from(format!("{} {}", status_icon(&p.status), p.status))
+            Cell::from(status_text(&p.status, status_icon(&p.status), status))
                 .style(Style::default().fg(status_color(&p.status))),
-        ];
-        if table.width >= 70 {
-            cells.push(Cell::from(p.ref_.as_deref().unwrap_or("-")));
-        }
-        if table.width >= 90 {
-            cells.push(Cell::from(p.sha.as_deref().unwrap_or("-").chars().take(8).collect::<String>()));
-        }
-        Row::new(cells)
+            Cell::from(fit(p.ref_.as_deref().unwrap_or("-"), ref_width)),
+            Cell::from(p.sha.as_deref().unwrap_or("-").chars().take(8).collect::<String>()),
+        ])
     });
     let widget = Table::new(rows, widths)
         .header(Row::new(labels).style(Style::default().add_modifier(Modifier::BOLD)))
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD));
     let mut cursor = TableState::default().with_selected(view.selected);
     frame.render_stateful_widget(widget, table, &mut cursor);
-    let text = if view.loading {
-        format!("{} Finding upstream pipelines…", spinner_frame())
+    let selected = &view.runs[view.selected];
+    let mut detail = format!("{} · {}", selected.project, selected.pipeline.status);
+    if view.loading {
+        detail.push_str(&format!("\n{} Finding upstream pipelines…", spinner_frame()));
     } else if let Some(notice) = view.notice {
-        notice.into()
-    } else {
-        format!("▶ Current · {}", view.runs[view.current].project)
-    };
-    frame.render_widget(Paragraph::new(text).block(Block::default().borders(Borders::TOP)), info);
+        detail.push('\n');
+        detail.push_str(notice);
+    }
+    frame.render_widget(Paragraph::new(detail).wrap(Wrap { trim: true })
+        .block(Block::default().borders(Borders::TOP)), info);
 }

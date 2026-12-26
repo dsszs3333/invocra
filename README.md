@@ -54,7 +54,7 @@ brew upgrade dsszs3333/tap/invocra
 
 ### Linux x86_64 release
 
-Use the [Linux archive](https://github.com/dsszs3333/invocra/releases/tag/v0.4.0) on x86_64 with glibc 2.39 or later.
+Use the [Linux archive](https://github.com/dsszs3333/invocra/releases/tag/v0.5.0) on x86_64 with glibc 2.39 or later.
 On other systems, use Homebrew or build from source.
 
 Download the archive and its checksum. If the checksum fails, stop before extraction.
@@ -62,10 +62,10 @@ Download the archive and its checksum. If the checksum fails, stop before extrac
 ```bash
 mkdir -p invocra-download
 cd invocra-download
-curl -fLO https://github.com/dsszs3333/invocra/releases/download/v0.4.0/invocra-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
-curl -fLO https://github.com/dsszs3333/invocra/releases/download/v0.4.0/SHA256SUMS
+curl -fLO https://github.com/dsszs3333/invocra/releases/download/v0.5.0/invocra-v0.5.0-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/dsszs3333/invocra/releases/download/v0.5.0/SHA256SUMS
 sha256sum --check SHA256SUMS &&
-tar -xzf invocra-v0.4.0-x86_64-unknown-linux-gnu.tar.gz &&
+tar -xzf invocra-v0.5.0-x86_64-unknown-linux-gnu.tar.gz &&
 install -Dm755 invocra "$HOME/.local/bin/invocra"
 "$HOME/.local/bin/invocra" --version
 ```
@@ -82,7 +82,7 @@ invocra --version
 ### From a pinned Git tag (Rust 1.88 or newer)
 
 ```bash
-cargo install --git https://github.com/dsszs3333/invocra.git --tag v0.4.0 --locked invocra
+cargo install --git https://github.com/dsszs3333/invocra.git --tag v0.5.0 --locked invocra
 invocra --version
 ```
 
@@ -98,6 +98,15 @@ For a local checkout, see [Building from source](#building-from-source).
 
 The dashboard follows the default branch. In the branches pane, press `Enter` to pin another branch.
 Press `u` to return to the default branch. To add an instance, press `a`.
+
+To replace a token, select the instance with `[` or `]` and press `Shift+A`.
+Check the URL, paste the token and press Enter. Press Esc to cancel.
+Invocra checks the token with GitLab before saving it in the system keyring.
+The active tab uses the new token immediately. Your projects and groups stay unchanged.
+Restart any running MCP server to load the new token.
+
+If you enter a saved URL through `a`, Invocra opens the same token screen.
+A trailing slash does not create another instance.
 
 | Task | Command |
 |---|---|
@@ -115,6 +124,31 @@ If a token expires, run `invocra auth login` again. Your project list stays inta
 `INVOCRA_GITLAB_TOKEN` supplies the same token to every configured instance.
 If the instances need different credentials, use the keyring.
 On a server without a keyring, supply the variable through your secret manager.
+
+## Connection settings
+
+Select an instance with `[` or `]` and press `Shift+A`. Leave the token blank to keep it
+when you change the connection. Press `Tab`, then use the left and right arrows to select a mode.
+The same controls are available on the token screen during setup.
+
+| Mode | Setting under `[[instance]]` | Behavior |
+|---|---|---|
+| Environment | Omit `proxy` | Use the proxy settings from the environment, including `NO_PROXY`. |
+| Direct | `proxy = "direct"` | Ignore proxy settings. Use the network available to your computer. |
+| Proxy | `proxy = "socks5://127.0.0.1:1080"` | Use the specified HTTP, HTTPS or SOCKS5 proxy. |
+
+In Proxy mode, type or paste the URL. Press `Tab` to review it. Press `Enter` to test
+the connection to GitLab. If the check fails, correct the settings or press `Esc` to cancel.
+Invocra keeps your previous settings until the check succeeds.
+
+Each instance uses its own route for API calls, logs and artifacts. Switching tabs does
+not change your environment. Restart running MCP servers to load the new settings.
+Invocra stores proxy URLs in `projects.toml`. Avoid embedding passwords in the URL.
+
+If GitLab requires a VPN, connect to the VPN first. For an existing SSH tunnel,
+select Proxy and enter the local SOCKS5 address. Use `socks5h://127.0.0.1:1080`
+if the tunnel must resolve the GitLab hostname. Check the tunnel and port if the
+connection fails. Invocra does not start a VPN or SSH tunnel.
 
 ## Configuration
 
@@ -239,6 +273,8 @@ Without an estimate, the local limit and HTTP 429 handling still apply.
 | `g` | find projects with running pipelines (outside log focus) |
 | `u` | unpin the selected branch |
 | `P` | pipeline history (latest 20) |
+| `I` | Create an issue from the selected project, job or open log |
+| `B` | Show build jobs for the tag commit on the default branch |
 | `C` | pipeline chain with project names, pipeline numbers and statuses |
 | `5`, then `m` | MR panel / cycle project, created, assigned scopes (latest 50) |
 | `N` | run a pipeline on the selected ref |
@@ -247,6 +283,7 @@ Without an estimate, the local limit and HTTP 429 handling still apply.
 | `o` | open the selected item in the browser |
 | `[` / `]` | switch the GitLab instance tab |
 | `a` | add a new instance (wizard) |
+| `A` | Edit the active token or press `Tab` to change the connection |
 | `R` | Retry the pipeline in Projects or the job in Pipeline |
 | `c` | cancel a running pipeline |
 | `p` | play a manual job |
@@ -259,12 +296,35 @@ In the tag list, `Enter` opens the latest pipeline for the current commit.
 If the tag moved and only an older pipeline exists, the list stays open.
 Press `Esc` in the tag pipeline to return to the branch you were watching.
 
+Press `B` to check the latest default branch pipeline for the same SHA. Invocra uses
+the build and deploy job names in `[[instance.release]]`. Without build rules, the
+window lists candidates and marks the result as unknown. Press `r` in the panel to refresh.
+
+Before you start a job, check the project, environment, ref, SHA and pipeline number.
+If the build is missing, incomplete or unsuccessful, press `y` to confirm deployment.
+The same applies to manual tag jobs without a deploy rule. In both cases, `Enter`
+has no effect. If the tag or job changes, reopen the tag with `T` and review it again.
+
 Press `x` to see the available actions and why some are unavailable.
 A spinner marks an action in progress. Review changes to pipelines, jobs and merge requests before you approve them.
 Use the tag form to create a tag. Use the job menu to save artifacts to Downloads.
 
 By default, Invocra sounds a bell and sends a desktop notification after a watched pipeline finishes.
 To disable both, set `notifications = false` under `[settings]`.
+
+### Creating an issue
+
+Press `I` in Projects for a blank form. In Pipeline or Log, select a job and press `I`.
+Invocra fills in the job name, pipeline and job links, ref and commit SHA when available.
+The log stays out of the draft.
+
+Use Tab and Shift+Tab to move between fields. Enter adds a line in the description.
+For labels and assignees, type a name or username and press Enter to search.
+Use ↑ and ↓ to select a result, Enter to toggle it and Esc to return to the form.
+Press Space to toggle confidentiality. Issues start with normal project visibility.
+
+Press F2 to review the full draft. Scroll with ↑ and ↓. Press Esc to edit or `y` to create the issue.
+Esc in the editor discards the draft. GitLab can execute quick actions such as `/close` in the text.
 
 ### Following a pipeline across projects
 
@@ -322,11 +382,30 @@ For startup diagnostics, use `invocra mcp --timings`. Timing data goes to standa
   and `manual_jobs`. A skipped pipeline with manual jobs returns `manual`.
   Successful runs return `completed` and include optional manual jobs.
   On timeout the last observed pipeline can be null.
+- `create_tag` uses the [write policy](#requesting-an-action) to create a new `tag`. Specify either `branch` or a full commit `sha`.
+  Include `message` for an annotated tag. Omit it for a lightweight tag.
+  Invocra checks the branch again before sending. If the branch moved or the tag exists, it stops.
+  GitLab receives the reviewed commit SHA. A tag can start a pipeline or deployment.
 - `list_tags` accepts `search`, `limit` (1–100, default 20) and `page` (default 1).
   Follow `next_page` until null. `get_tag_pipeline` checks the current tag commit.
 - `get_job_log` removes ANSI escapes and GitLab Runner section markers while
   retaining command output. It returns the last 8192 bytes by default,
   up to 65536 with `max_bytes`.
+
+### GitLab issues over MCP
+
+Use the configured instance and project ID for each call.
+
+- `list_issues` searches titles and descriptions. Pass `search`, `page` (starts at 1) and `limit` (1–100, default 20).
+  Use `next_page` to continue.
+- `get_issue` takes the project number as `issue_iid`. Set `comments_page` to 1 for the latest 20 comments.
+  Follow `next_comments_page` for older comments.
+- `create_issue` requires a title. Optional fields are `description`, `labels`, `assignees` and `confidential` (default false).
+  Use arrays of exact label names and project member usernames. Some GitLab plans allow only one assignee.
+- `add_issue_comment` takes `issue_iid` and `body`.
+
+Both changes follow the [write policy](#requesting-an-action). Review the full text, including any GitLab quick actions.
+Invocra checks labels and assignees again before sending. If the result is uncertain, check GitLab before retrying.
 
 ### Agent skill
 
@@ -399,13 +478,45 @@ Give the agent access only to the MCP tools.
 An agent with shell access under your account can open a terminal, change files or use your credentials.
 Keep production access controls in GitLab.
 
-1. Add `--allow-write` to the server arguments. Keep the server running.
-2. Ask the agent to request `play_job`, `retry_job` or `retry_pipeline`. The request expires after five minutes.
+| Server command | Write policy |
+|---|---|
+| `invocra mcp` | Read-only, even if the project has rules. |
+| `invocra mcp --allow-write` | Immediate for actions that match a project rule. All others require approval. |
+| `invocra mcp --yolo` | All supported writes execute immediately. This overrides project rules and `--allow-write`. |
+
+**YOLO can deploy to production.** It also sends GitLab quick actions in descriptions and comments.
+All modes respect the configured projects, group membership and token permissions.
+
+For selective automation, use `--allow-write` and add a rule under the correct instance in `projects.toml`.
+Use one rule per project ID, including projects from groups. Restart MCP after edits.
+
+```toml
+[[instance.mcp]]
+project_id = 12345
+auto_approve = ["create_issue", "add_issue_comment", "retry_job", "create_tag"]
+job_names = ["build", "test"]
+tag_patterns = ["rc-*", "canary"]
+```
+
+The example permits issue creation, comments, retries of two jobs and tags named `canary` or starting with `rc-`.
+Lines that start with a slash in a description or comment still require approval under project rules.
+`job_names` matches exact names for `play_job` and `retry_job`. `tag_patterns` accepts exact names or a trailing `*`.
+An omitted filter allows all names for a listed action. An empty array matches none.
+`retry_pipeline` retries the whole pipeline regardless of job filters. A tag can trigger a deployment.
+
+An immediate call returns `status: executed` with `mode` and `result`. Check the resulting state before reporting completion.
+Invocra logs each automatic attempt and outcome in `mcp-actions.jsonl` next to `projects.toml`.
+If the first log entry fails, Invocra stops before the write. If `audit_complete` is false, check GitLab before retrying.
+
+For a response with `status: pending_approval`, follow these steps.
+
+1. Keep the server running.
+2. Review the request within five minutes.
 3. Review the returned `human_command`. It includes the full path to the running binary.
 4. Run that command in a separate trusted terminal with the same account, configuration and credentials.
-5. Review the instance, project, pipeline, ref, SHA and action.
+5. Review the instance, project and action. Check the CI target or the full issue or comment text.
 6. To approve the action once, type `yes`. Any other answer cancels the request.
-7. Refresh the pipeline to see the result.
+7. Refresh the pipeline, tag or issue to see the result.
 
 Invocra checks access and the target again before it sends the action to GitLab.
 A pending request makes no change in GitLab.
@@ -414,8 +525,8 @@ A pending request makes no change in GitLab.
 
 | Task | Required access |
 |---|---|
-| View pipelines, jobs and logs | `read_api` and project access |
-| Control jobs, create tags, approve or merge changes | `api` and permission for the action |
+| View issues, comments, pipelines, jobs and logs | `read_api` and project access |
+| Create issues or comments, control jobs, create tags, approve or merge changes | `api` and permission for the action |
 | View CI/CD variables | Maintainer role. Press `s` to reveal a masked value. |
 
 Use a short expiration period. For one project, consider a project access token.

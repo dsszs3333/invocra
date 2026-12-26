@@ -29,6 +29,7 @@ pub(crate) fn step(selected: &mut usize, len: usize, down: bool) -> bool {
 /// Side effects requested by key handling; executed by the run loop.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    Issue(crate::issues::Task),
     Quit,
     Refresh,
     /// Scan every dashboard project for a running pipeline, then pin+jump to the branch being built.
@@ -39,6 +40,7 @@ pub(crate) enum Command {
     },
     /// Suspend the dashboard to run the setup wizard and add a new instance.
     AddInstance,
+    UpdateToken,
     /// Re-fetch a single project's pipeline, e.g. after its tracked branch changed.
     RefreshProject {
         project_id: u64,
@@ -136,6 +138,7 @@ pub(crate) fn apply_key(state: &mut AppState, key: &KeyEvent) -> Vec<Command> {
         return Vec::new();
     }
 
+    if matches!(state.overlay, Overlay::Issue(_)) { return state.issue_key(key.code); }
     if state.overlay != Overlay::None {
         return handle_overlay_input(state, key.code);
     }
@@ -232,17 +235,26 @@ fn handle_overlay_input(state: &mut AppState, code: KeyCode) -> Vec<Command> {
 
     let mut commands = Vec::new();
     let mut confirmed: Option<Action> = None;
+    if matches!(state.overlay, Overlay::Builds | Overlay::Confirm(_))
+        && matches!(code, KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k'))
+    {
+        state.release.scroll(matches!(code, KeyCode::Down | KeyCode::Char('j')));
+    }
     match &mut state.overlay {
         // VariableValue is handled earlier via `handle_value_window_input`.
         Overlay::Help
         | Overlay::None
+        | Overlay::Issue(_)
+        | Overlay::Builds
         | Overlay::Chain(_)
         | Overlay::Pipelines(_)
         | Overlay::Tags(_)
         | Overlay::VariableValue(_)
         | Overlay::ActionMenu(_) => {}
         Overlay::Confirm(action) => {
-            if matches!(code, KeyCode::Char('y') | KeyCode::Enter) {
+            if matches!(code, KeyCode::Char('y') | KeyCode::Enter)
+                && state.release.review.as_ref().is_none_or(|r| r.accepts(code == KeyCode::Char('y')))
+            {
                 confirmed = Some(action.clone());
             }
         }
@@ -269,7 +281,8 @@ fn overlay_wants_close(overlay: &Overlay, code: KeyCode) -> bool {
             !view.searching && matches!(code, KeyCode::Esc | KeyCode::Char('q' | 'v'))
         }
         // The value window restores the variables overlay on close, so it handles Esc/q itself.
-        Overlay::VariableValue(_) | Overlay::None => false,
+        Overlay::VariableValue(_) | Overlay::Issue(_) | Overlay::None => false,
+        Overlay::Builds => matches!(code, KeyCode::Esc | KeyCode::Char('q' | 'B')),
         Overlay::Chain(_) => matches!(code, KeyCode::Esc | KeyCode::Char('q' | 'C')),
         Overlay::Pipelines(_) => matches!(code, KeyCode::Esc | KeyCode::Char('q' | 'P')),
         Overlay::Environments(_) => matches!(code, KeyCode::Esc | KeyCode::Char('q' | 'e')),
@@ -756,6 +769,7 @@ fn handle_global_keys(state: &mut AppState, code: KeyCode) -> Option<Vec<Command
         KeyCode::Char(']') => Some(vec![Command::SwitchInstance { delta: 1 }]),
         KeyCode::Char('[') => Some(vec![Command::SwitchInstance { delta: -1 }]),
         KeyCode::Char('a') => Some(vec![Command::AddInstance]),
+        KeyCode::Char('A') => Some(vec![Command::UpdateToken]),
         KeyCode::Char('?') => {
             state.overlay = Overlay::Help;
             Some(Vec::new())
@@ -890,6 +904,16 @@ fn handle_action_keys(state: &mut AppState, code: KeyCode) -> Option<Vec<Command
         }
         KeyCode::Char('L') => Some(open_job_log(state)),
         KeyCode::Char('v') => Some(open_variables(state)),
+        KeyCode::Char('I') => Some(state.open_issue()),
+        KeyCode::Char('B') => {
+            if state.release.build.is_some() {
+                state.release.scroll = 0;
+                state.overlay = Overlay::Builds;
+            } else {
+                state.status_message = "Open a tag with T first".into();
+            }
+            Some(Vec::new())
+        }
         KeyCode::Char('C') => Some(state.open_chain()),
         KeyCode::Char('P') => Some(open_pipelines(state)),
         KeyCode::Char('e') => Some(open_environments(state)),
@@ -1372,6 +1396,7 @@ fn open_downstream_pipeline(state: &mut AppState) -> Vec<Command> {
         project_id: downstream.project_id,
         project,
         pipeline: Pipeline {
+            tag: None,
             id: downstream.id,
             iid: None,
             status: downstream.status,
@@ -1400,6 +1425,7 @@ fn open_job_log(state: &mut AppState) -> Vec<Command> {
     state.log = Some(LogViewState {
         project_id: job.project_id,
         job_id: job.job_id,
+        issue_description: state.issue_description(),
         job_name: job.name,
         job_status: job.status.to_string(),
         lines: Vec::new(),
@@ -1651,6 +1677,7 @@ mod tests {
 
     fn pipeline(status: &str) -> Pipeline {
         Pipeline {
+            tag: None,
             id: 42,
             iid: Some(9),
             status: status.into(),
@@ -1843,6 +1870,13 @@ mod tests {
     }
 
     #[test]
+    fn uppercase_a_updates_the_token_and_lowercase_adds_an_instance() {
+        let mut state = state_with_projects(&[("group/api", 1)]);
+        assert_eq!(press(&mut state, KeyCode::Char('A')), vec![Command::UpdateToken]);
+        assert_eq!(press(&mut state, KeyCode::Char('a')), vec![Command::AddInstance]);
+    }
+
+    #[test]
     fn number_keys_switch_focus_to_matching_panel() {
         let mut state = state_with_projects(&[("group/api", 1)]);
         assert_eq!(state.focus, Focus::Projects);
@@ -1915,6 +1949,44 @@ mod tests {
         let commands = press(&mut state, KeyCode::Char('q'));
         assert!(commands.is_empty(), "q closes overlay instead of quitting");
         assert_eq!(state.overlay, Overlay::None);
+    }
+
+    #[tokio::test]
+    async fn manual_tag_requires_explicit_confirmation_and_keeps_reviewed_target() {
+        let mut state = state_with_pipeline("skipped", vec![job(15, "deploy_prod", "manual")]);
+        let run = state.items[0].pipeline.as_mut().unwrap();
+        run.tag = Some(true);
+        run.sha = Some("abc".into());
+        state.focus = Focus::Detail;
+        let client = gitlab::GitLabClient::demo().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        state.sync_release(&tx, 0, &client);
+        assert_eq!(state.manual_label(1), Some("Есть ручные задания"));
+        press(&mut state, KeyCode::Char('B'));
+        assert_eq!(state.overlay, Overlay::Builds);
+        press(&mut state, KeyCode::Esc);
+        press(&mut state, KeyCode::Char('p'));
+        state.sync_release(&tx, 0, &client);
+        assert!(press(&mut state, KeyCode::Enter).is_empty());
+        assert!(matches!(state.overlay, Overlay::Confirm(_)));
+        press(&mut state, KeyCode::Esc);
+        state.sync_release(&tx, 0, &client);
+        state.release.rules.push(config::ReleaseRule {
+            project_id: 1, build_jobs: vec!["images".into()],
+            deploy_job: Some("deploy_prod".into()), environment: Some("prod".into()),
+        });
+        assert_eq!(state.manual_label(1), Some("Ожидает запуска"));
+        press(&mut state, KeyCode::Char('p'));
+        state.sync_release(&tx, 0, &client);
+        state.items[0].jobs[0].id = 16;
+        state.sync_release(&tx, 0, &client);
+        let review = state.release.review.as_ref().unwrap();
+        assert_eq!(review.environment.as_deref(), Some("prod"));
+        assert_eq!(review.number, "#9");
+        assert_eq!(review.sha.as_deref(), Some("abc"));
+        assert!(press(&mut state, KeyCode::Enter).is_empty());
+        assert!(matches!(press(&mut state, KeyCode::Char('y')).as_slice(),
+            [Command::Dispatch(Action::PlayJob { job_id: 15, .. })]));
     }
 
     #[test]
@@ -2377,6 +2449,38 @@ mod tests {
         assert!(commands.is_empty());
         assert_eq!(state.overlay, Overlay::None);
         assert!(state.pending_actions.is_empty());
+    }
+
+    #[test]
+    fn issue_draft_keeps_the_open_log_context_and_submits_once() {
+        use crate::issues::Task;
+        let mut state = state_with_pipeline("failed", vec![job(10, "build", "failed")]);
+        press(&mut state, KeyCode::Char('3'));
+        press(&mut state, KeyCode::Enter);
+        state.log.as_mut().unwrap().raw.push("private log".into());
+        state.items[0].jobs.clear();
+        press(&mut state, KeyCode::Char('I'));
+        press(&mut state, KeyCode::F(2));
+        press(&mut state, KeyCode::Esc);
+        assert!(press(&mut state, KeyCode::Char('界')).is_empty());
+        press(&mut state, KeyCode::F(2));
+        let commands = press(&mut state, KeyCode::Char('y'));
+        let [Command::Issue(Task::Create(1, draft))] = &commands[..] else { panic!("missing issue") };
+        assert_eq!(draft.title, "build界");
+        assert!(draft.description.contains("Job:"));
+        assert!(!draft.description.contains("private log"));
+        assert!(press(&mut state, KeyCode::Char('y')).is_empty());
+    }
+
+    #[test]
+    fn empty_project_issue_cannot_be_submitted() {
+        let mut state = state_with_projects(&[("group/api", 1)]);
+        press(&mut state, KeyCode::Char('I'));
+        assert!(matches!(state.overlay, Overlay::Issue(_)));
+        press(&mut state, KeyCode::F(2));
+        assert!(press(&mut state, KeyCode::Char('y')).is_empty());
+        press(&mut state, KeyCode::Esc);
+        assert_eq!(state.overlay, Overlay::None);
     }
 
     #[test]
@@ -2845,6 +2949,7 @@ mod tests {
 
     fn older_pipeline(id: u64, iid: u64, status: &str) -> Pipeline {
         Pipeline {
+            tag: None,
             id,
             iid: Some(iid),
             status: status.into(),

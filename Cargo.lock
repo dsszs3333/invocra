@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "invocra"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "invocra-config"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "invocra-gitlab"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "httpdate",
  "httpmock",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "invocra-storage"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "keyring",
  "serde",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "invocra-tui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "crossterm",

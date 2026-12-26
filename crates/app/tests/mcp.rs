@@ -30,6 +30,7 @@ fn stdio_enforces_scope_and_only_prepares_writes() {
         id = 88
     "#)).unwrap();
     mock_release(&server);
+    mock_issues(&server);
     server.mock(|when, then| {
         when.path("/api/v4/projects/1");
         then.json_body(json!({"id":1,"name":"test","path_with_namespace":"demo/test","default_branch":"main"}));
@@ -63,12 +64,7 @@ fn stdio_enforces_scope_and_only_prepares_writes() {
         then.status(403);
     });
     for write in [false, true] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_invocra"));
-        command.arg("mcp").env("HOME", home.path()).env("INVOCRA_GITLAB_TOKEN", "test-token");
-        if write {
-            command.arg("--allow-write");
-        }
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = start_mcp(home.path(), write);
         let mut input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut rpc = |method: &str, params: Value| send(&mut input, &mut output, method, params);
@@ -79,6 +75,8 @@ fn stdio_enforces_scope_and_only_prepares_writes() {
         let listed = rpc("tools/list", json!({}));
         let tools = listed["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.iter().any(|t| t["name"] == "play_job"), write);
+        check_issues(&url, write, tools, &mut rpc);
+        check_tag_request(&url, write, tools, &mut rpc);
         if !write {
             check_reads(&url, &mut rpc);
         }
@@ -123,6 +121,14 @@ fn send(input: &mut impl Write, output: &mut impl BufRead, method: &str, params:
 }
 
 fn mock_release(server: &MockServer) {
+    server.mock(|when,then| {
+        when.method(Method::GET).path("/api/v4/projects/1/repository/branches/main");
+        then.json_body(json!({"name":"main","commit":{"id":"a".repeat(40)}}));
+    });
+    server.mock(|when,then| {
+        when.method(Method::GET).path("/api/v4/projects/1/repository/tags/v2");
+        then.status(404);
+    });
     server.mock(|when, then| {
         when.path("/api/v4/groups/88/projects");
         then.json_body(json!([{"id":4,"name":"other","path_with_namespace":"demo/other"}]));
@@ -298,4 +304,192 @@ fn detect_previews_group_project_and_ignores_piped_confirmation() {
     assert!(text.contains(r#"environment = "prod""#));
     assert!(!text.contains("wrong"));
     assert_eq!(std::fs::read_to_string(path).unwrap(), config);
+}
+
+fn mock_issues(server: &MockServer) {
+    let issue = json!({"id":782,"iid":7,"project_id":1,"title":"Trial","state":"opened",
+        "web_url":"http://example.invalid/issues/7","confidential":true,"labels":[],"assignees":[],
+        "description":"line one"});
+    server.mock(|when,then| {
+        when.method(Method::GET).path("/api/v4/projects/1/issues")
+            .query_param("search","a & b").query_param("page","2").query_param("per_page","5");
+        then.header("x-next-page","3").json_body(json!([issue]));
+    });
+    server.mock(|when,then| {
+        when.method(Method::GET).path("/api/v4/projects/1/issues/7");
+        then.json_body(issue);
+    });
+    server.mock(|when,then| {
+        when.method(Method::GET).path("/api/v4/projects/1/issues/7/notes").query_param("page","1");
+        then.header("x-next-page","2").json_body(json!([
+            {"id":3,"body":"done","system":false}, {"id":4,"body":"assigned","system":true}
+        ]));
+    });
+    server.mock(|when,then| {
+        when.path("/api/v4/projects/1/labels");
+        then.json_body(json!([{"id":2,"name":"bug"}]));
+    });
+    server.mock(|when,then| {
+        when.path("/api/v4/projects/1/members/all").query_param("query","anna");
+        then.json_body(json!([{"id":12,"username":"anna","name":"Anna"}]));
+    });
+}
+
+fn check_issues(url: &str, write: bool, tools: &[Value], rpc: &mut impl FnMut(&str, Value) -> Value) {
+    for name in ["create_issue","add_issue_comment"] {
+        assert_eq!(tools.iter().any(|t| t["name"] == name), write);
+    }
+    let mut call = |name: &str, mut args: Value| {
+        args["instance"] = json!(url);
+        if args.get("project_id").is_none() { args["project_id"] = json!(1); }
+        rpc("tools/call",json!({"name":name,"arguments":args}))["result"].clone()
+    };
+    let list = call("list_issues", json!({"search":"a & b","limit":5,"page":2}));
+    assert_eq!(list["structuredContent"]["issues"][0]["iid"], 7);
+    assert_eq!(list["structuredContent"]["next_page"], 3);
+    assert_eq!(call("list_issues", json!({"page":0}))["isError"], true);
+    assert_eq!(call("get_issue", json!({"issue_iid":7,"project_id":9}))["isError"], true);
+    let issue = call("get_issue", json!({"issue_iid":7}));
+    assert_eq!(issue["structuredContent"]["issue"]["description"], "line one");
+    assert!(issue["structuredContent"].get("comments").is_none());
+    let discussion = call("get_issue", json!({"issue_iid":7,"comments_page":1}));
+    assert_eq!(discussion["structuredContent"]["comments"].as_array().unwrap().len(),1);
+    assert_eq!(discussion["structuredContent"]["next_comments_page"],2);
+    if !write { return; }
+    for bad in [json!({"title":" "}), json!({"title":"test","labels":["new"]}),
+        json!({"title":"test","labels":["bug,new"]}), json!({"title":"test","assignees":["an"]}),
+        json!({"title":"test","project_id":9})] {
+        assert_eq!(call("create_issue",bad)["isError"],true);
+    }
+    let draft = call("create_issue",json!({"title":"test","description":"text\n/close",
+        "labels":["bug"],"assignees":["@anna"],"confidential":true}));
+    let target = &draft["structuredContent"]["target"];
+    assert_eq!(target["action"]["CreateIssue"]["assignees"][0]["id"],12);
+    assert_eq!(target["quick_actions_warning"],true);
+    let note = call("add_issue_comment", json!({"issue_iid":7,"body":"test"}));
+    assert_eq!(note["structuredContent"]["target"]["action"]["AddIssueComment"]["id"],782);
+    assert_eq!(note["structuredContent"]["status"],"pending_approval");
+}
+
+fn start_mcp(home: &std::path::Path, write: bool) -> std::process::Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_invocra"));
+    command.arg("mcp").env("HOME", home).env("INVOCRA_GITLAB_TOKEN", "test-token");
+    if write {
+        command.arg("--allow-write");
+    }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+}
+
+fn check_tag_request(url: &str, write: bool, tools: &[Value], rpc: &mut impl FnMut(&str, Value) -> Value) {
+    assert_eq!(tools.iter().any(|t| t["name"] == "create_tag"), write);
+    let mut call = |args: Value| {
+        let mut arguments = json!({"instance":url,"project_id":1,"tag":"v2"});
+        arguments.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        rpc("tools/call",json!({"name":"create_tag","arguments":arguments}))
+    };
+    let reply = call(json!({"branch":"main","message":"release"}));
+    if !write {
+        assert!(reply.get("error").is_some() || reply["result"]["isError"] == true);
+        return;
+    }
+    let content = &reply["result"]["structuredContent"];
+    assert_eq!(content["status"],"pending_approval");
+    assert_eq!(content["target"]["sha"],"a".repeat(40));
+    assert_eq!(content["target"]["message"],"release");
+    assert_eq!(content["target"]["action"],"CreateTag");
+    for args in [json!({}), json!({"branch":"main","sha":"a".repeat(40)}),json!({"sha":"abc"}),
+        json!({"branch":"main","project_id":9}),json!({"branch":"main","tag":"v1"}),
+        json!({"branch":"main","tag":"../bad"})] {
+        assert_eq!(call(args)["result"]["isError"], true);
+    }
+}
+
+#[test]
+fn project_rules_and_yolo_control_immediate_writes() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/invocra");
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = MockServer::start();
+    let url = server.base_url();
+    std::fs::write(dir.join("projects.toml"), format!(r#"
+        [[instance]]
+        url = "{url}"
+        allow_insecure_http = true
+        requests_per_minute = "unlimited"
+        [[instance.project]]
+        id = 1
+        name = "test"
+        [[instance.mcp]]
+        project_id = 1
+        auto_approve = ["create_issue"]
+    "#)).unwrap();
+    server.mock(|when,then| {
+        when.method(Method::GET).path("/api/v4/projects/1");
+        then.json_body(json!({"id":1,"name":"test"}));
+    });
+    let writes = server.mock(|when,then| {
+        when.method(Method::POST).path("/api/v4/projects/1/issues");
+        then.status(201).json_body(json!({"id":10,"iid":2,"title":"private title","state":"opened",
+            "web_url":"http://example.invalid/i/2","project_id":1,"confidential":true,"labels":[],"assignees":[]}));
+    });
+    for mode in ["--allow-write", "--yolo"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_invocra"))
+            .args(["mcp",mode]).env("HOME",home.path()).env("INVOCRA_GITLAB_TOKEN","test-token")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        send(&mut input, &mut output, "initialize", json!({
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}
+        }));
+        for description in ["private body", "line\n /assign @user"] {
+            let reply = send(&mut input, &mut output, "tools/call",json!({
+                "name":"create_issue","arguments":{"instance":url,"project_id":1,
+                    "title":"private title","description":description}
+            }));
+            let result = &reply["result"]["structuredContent"];
+            if mode == "--allow-write" && description.contains('/') {
+                assert_eq!(result["status"],"pending_approval");
+            } else {
+                assert_eq!(result["status"],"executed","{reply}");
+                assert_eq!(result["result"]["issue_iid"],2);
+                assert!(result.get("approval_id").is_none());
+            }
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+    writes.assert_calls(3);
+    let log = std::fs::read_to_string(dir.join("mcp-actions.jsonl")).unwrap();
+    assert_eq!(log.lines().count(),6);
+    assert!(!log.contains("private") && !log.contains("@user") && !log.contains("test-token"));
+}
+
+#[test]
+fn mcp_distinguishes_invalid_token_and_client_errors_without_leaking_secrets() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/invocra");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("projects.toml"), r#"
+        [[instance]]
+        url = "https://example.invalid"
+        proxy = "http://secret-proxy:password@[bad"
+    "#).unwrap();
+    for (token, expected) in [("test-token\ninvalid", "token format"), ("test-token", "HTTP client")] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_invocra"))
+            .arg("mcp").env("HOME",home.path()).env("INVOCRA_GITLAB_TOKEN",token)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        send(&mut input, &mut output, "initialize", json!({
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}
+        }));
+        let response = send(&mut input, &mut output, "tools/call",json!({
+            "name":"list_projects","arguments":{"instance":"https://example.invalid"}
+        }));
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("secret-proxy") && !text.contains("password"));
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
 }

@@ -132,6 +132,8 @@ pub(crate) enum Overlay {
     /// Full-value viewer opened from the variables overlay; supports mouse substring selection.
     VariableValue(ValueViewState),
     Pipelines(PipelinesViewState),
+    Issue(Box<crate::issues::Form>),
+    Builds,
     Chain(crate::chain::ChainView),
     Environments(EnvironmentsViewState),
     Tags(TagsViewState),
@@ -189,6 +191,7 @@ pub(crate) struct LogViewState {
     pub(crate) project_id: u64,
     pub(crate) job_id: u64,
     pub(crate) job_name: String,
+    pub(crate) issue_description: String,
     pub(crate) job_status: String,
     /// Display rows: the sanitized trace wrapped to `wrap_width`. Everything (cursor, selection,
     /// scroll, mouse mapping) indexes these, so one row stays one screen line after wrapping.
@@ -1003,6 +1006,7 @@ impl CachedView {
 
 #[derive(Debug)]
 pub struct AppState {
+    pub(crate) release: crate::release::State,
     pub(crate) instance_url: String,
     pub(crate) items: Vec<ProjectSnapshot>,
     sources: RefreshSources,
@@ -1040,6 +1044,7 @@ pub struct AppState {
     /// Monotonic counter tagging log-viewer fetches; see [`LogViewState::generation`].
     pub(crate) log_generation: u64,
     pub(crate) tags_generation: u64,
+    pub(crate) issue_generation: u64,
     pub(crate) chain_generation: u64,
     pub(crate) chains: HashMap<u64, Vec<gitlab::PipelineLink>>,
     /// In-memory only cache of CI/CD variables per project, for instant re-open.
@@ -1083,6 +1088,7 @@ impl AppState {
             .collect();
 
         let mut state = Self {
+            release: crate::release::State::default(),
             instance_url: String::new(),
             items,
             sources,
@@ -1108,6 +1114,7 @@ impl AppState {
             in_flight: HashSet::new(),
             log_generation: 0,
             tags_generation: 0,
+            issue_generation: 0,
             chain_generation: 0,
             chains: HashMap::new(),
             variables_cache: HashMap::new(),
@@ -1153,6 +1160,7 @@ impl AppState {
         items.sort_by(|left, right| left.configured.name.cmp(&right.configured.name));
 
         let mut state = Self {
+            release: crate::release::State::default(),
             instance_url: String::new(),
             items,
             sources,
@@ -1178,6 +1186,7 @@ impl AppState {
             in_flight: HashSet::new(),
             log_generation: 0,
             tags_generation: 0,
+            issue_generation: 0,
             chain_generation: 0,
             chains: HashMap::new(),
             variables_cache: HashMap::new(),
@@ -2447,6 +2456,7 @@ mod tests {
 
     fn pipeline(id: u64, status: &str) -> gitlab::Pipeline {
         gitlab::Pipeline {
+            tag: None,
             id,
             iid: Some(id),
             status: status.into(),
@@ -3018,6 +3028,7 @@ mod tests {
             project_id: 1,
             job_id: 10,
             job_name: String::from("build"),
+            issue_description: String::new(),
             job_status: String::from("running"),
             lines: (0..100).map(|n| n.to_string()).collect(),
             raw: (0..100).map(|n| n.to_string()).collect(),
@@ -3138,6 +3149,7 @@ mod tests {
             project_id: 1,
             job_id: 10,
             job_name: String::from("build"),
+            issue_description: String::new(),
             job_status: String::from("running"),
             lines: (0..count).map(|n| n.to_string()).collect(),
             raw: (0..count).map(|n| n.to_string()).collect(),

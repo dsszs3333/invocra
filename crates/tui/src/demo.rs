@@ -24,6 +24,8 @@ impl InstanceRuntime {
             })
             .collect();
         Ok(Self {
+            proxy: None,
+            releases: Vec::new(),
             request_overrides: Default::default(),
             url: DEMO_URL.into(),
             client,
@@ -56,6 +58,7 @@ pub(crate) fn simulate_command(command: &Command, state: &mut AppState) -> bool 
             "download artifacts".into()
         }
         Command::OpenUrl { .. } => "open in browser".into(),
+        Command::UpdateToken => "update token (disabled)".into(),
         Command::AddInstance => "add instance (disabled)".into(),
         _ => return false,
     };
@@ -136,6 +139,7 @@ mod tests {
                 url: "https://demo.gitlab.example".into(),
             },
             Command::AddInstance,
+            Command::UpdateToken,
             Command::CreateTag {
                 project_id: 1,
                 tag_name: "v2.0".into(),

@@ -1,11 +1,11 @@
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
 
 use gitlab::MergeRequest;
 
-use super::util::{panel_block, spinner_frame, status_color, status_icon};
+use super::util::{columns, fit, status_text, status_width, width, panel_block, spinner_frame, status_color, status_icon};
 use crate::state::{AppState, Focus, HeadPipelineSlot};
 
 /// Renders the `[5] MRs` panel. Collapsed (title line only) it still shows the count, so the
@@ -56,19 +56,22 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
 
+    let number = panel.mrs.iter().map(|m| width(&format!("!{}", m.iid))).max().unwrap_or(2);
+    let statuses = panel.mrs.iter().filter_map(|m| match panel.head_pipelines.get(&(m.project_id, m.iid)) {
+        Some(HeadPipelineSlot::Loaded(Some(p))) => Some(&p.status),
+        _ => None,
+    });
+    let ci = status_width(statuses, inner.width.saturating_sub(number + 16).max(9));
+    let status = panel.mrs.iter().map(|m| width(&mr_status(m))).max().unwrap_or(6).clamp(6, 24);
+    let (widths, title_room) = columns(inner.width, &[number, 0, ci], &[status, 12, 24], 16);
     let rows = panel.mrs.iter().map(|mr| {
         Row::new([
             Cell::from(format!("!{}", mr.iid)),
-            Cell::from(mr.title.as_str()),
-            Cell::from(
-                mr.author
-                    .as_ref()
-                    .map_or("-", |a| a.username.as_str())
-                    .to_owned(),
-            ),
+            Cell::from(fit(&mr.title, title_room)),
+            ci_cell(state, mr, ci),
+            Cell::from(fit(&mr_status(mr), status)),
+            Cell::from(mr.author.as_ref().map_or("-", |a| a.username.as_str())),
             Cell::from(format!("{}→{}", mr.source_branch, mr.target_branch)),
-            ci_cell(state, mr),
-            Cell::from(mr_status(mr)),
         ])
     });
     let highlight = if focused {
@@ -76,20 +79,8 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         Style::default().add_modifier(Modifier::DIM)
     };
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(6),
-            Constraint::Min(16),
-            Constraint::Length(10),
-            Constraint::Min(12),
-            Constraint::Length(12),
-            Constraint::Length(12),
-        ],
-    )
-    .header(Row::new([
-        "MR", "Title", "Author", "Branches", "CI", "Status",
-    ]))
+    let table = Table::new(rows, widths)
+    .header(Row::new(["MR", "Title", "CI", "Status", "Author", "Branches"]))
     .row_highlight_style(highlight);
 
     let mut table_state = TableState::default();
@@ -102,14 +93,11 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
 
 /// The CI column: the head pipeline's status once fetched, a spinner while loading, `-` when the
 /// MR has no pipeline, and `?` before the row has been selected (fetch is selection-driven).
-fn ci_cell(state: &AppState, mr: &MergeRequest) -> Cell<'static> {
+fn ci_cell(state: &AppState, mr: &MergeRequest, room: u16) -> Cell<'static> {
     match state.mr_panel.head_pipelines.get(&(mr.project_id, mr.iid)) {
         Some(HeadPipelineSlot::Loading) => Cell::from(spinner_frame().to_string()),
-        Some(HeadPipelineSlot::Loaded(Some(pipeline))) => Cell::from(format!(
-            "{} {}",
-            status_icon(&pipeline.status),
-            pipeline.status
-        ))
+        Some(HeadPipelineSlot::Loaded(Some(pipeline))) => Cell::from(
+            status_text(&pipeline.status, status_icon(&pipeline.status), room))
         .style(Style::default().fg(status_color(&pipeline.status))),
         Some(HeadPipelineSlot::Loaded(None)) => Cell::from("-"),
         Some(HeadPipelineSlot::Failed(_)) => {
@@ -120,7 +108,7 @@ fn ci_cell(state: &AppState, mr: &MergeRequest) -> Cell<'static> {
 }
 
 /// The Status column: draft/conflicts trump the server's detailed merge status.
-fn mr_status(mr: &MergeRequest) -> String {
+pub(super) fn mr_status(mr: &MergeRequest) -> String {
     if mr.draft {
         String::from("draft")
     } else if mr.has_conflicts {

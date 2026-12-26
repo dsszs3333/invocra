@@ -44,12 +44,20 @@ impl HttpClient {
             if total_timeout {
                 builder = builder.timeout(std::time::Duration::from_secs(20));
             }
-            if let Some(proxy) = proxy {
-                builder = builder.proxy(
-                    reqwest::Proxy::all(proxy)
-                        .map_err(|source| GitLabError::BuildClient { source })?,
-                );
-            }
+            builder = match proxy {
+                None => builder,
+                Some("direct") => builder.no_proxy(),
+                Some(address) => {
+                    let url = reqwest::Url::parse(address).map_err(|_| GitLabError::InvalidProxy)?;
+                    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+                        || url.host().is_none() || url.query().is_some() || url.fragment().is_some()
+                        || !matches!(url.path(), "" | "/")
+                    {
+                        return Err(GitLabError::InvalidProxy);
+                    }
+                    builder.proxy(reqwest::Proxy::all(url).map_err(|_| GitLabError::InvalidProxy)?)
+                }
+            };
             builder
                 .build()
                 .map_err(|source| GitLabError::BuildClient { source })

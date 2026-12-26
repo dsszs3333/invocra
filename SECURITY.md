@@ -30,7 +30,7 @@ invocra works with GitLab Personal Access Tokens:
 Token scope, least privilege:
 
 - `read_api` is enough for read-only use (just viewing dashboards).
-- `api` is needed only for the write actions (pipeline/job control, tags, MR approval/merge).
+- `api` is needed only for the write actions (issues, comments, pipeline/job control, tags, MR approval/merge).
 - Prefer a short expiration and revoke the token if you suspect exposure.
 - For a single project, a **project access token** limits access to that project
   rather than your whole account.

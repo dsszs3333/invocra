@@ -9,17 +9,8 @@ use crate::render::invocra;
 
 pub(super) fn render(frame: &mut Frame, state: &OnboardingState) {
     match state.step {
-        Step::Url => render_field(frame, state, "GitLab URL", &state.url, false),
-        Step::Token => {
-            render_field(
-                frame,
-                state,
-                "Personal Access Token",
-                &state.masked_token(),
-                true,
-            );
-        }
-        Step::Validating => render_message(frame, "Checking token and loading projects…"),
+        Step::Url => render_url(frame, state),
+        Step::Token | Step::Validating => render_connection(frame, state),
         Step::Select => render_select(frame, state),
         Step::AddMore => render_message(
             frame,
@@ -28,7 +19,45 @@ pub(super) fn render(frame: &mut Frame, state: &OnboardingState) {
     }
 }
 
-fn render_field(frame: &mut Frame, state: &OnboardingState, label: &str, value: &str, last: bool) {
+fn render_connection(frame: &mut Frame, state: &OnboardingState) {
+    let area = crate::render::util::centered_rect(95, Constraint::Length(16), frame.area());
+    let title = if state.updating { " Update access token / connection " } else { " Step 2/3 · Connection " };
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines = vec![
+        Line::styled(state.gitlab_url(), Style::default().fg(Color::Cyan)),
+        Line::from(""),
+        Line::from("Personal Access Token"),
+    ];
+    let token = if state.updating && state.token_input().is_empty() {
+        "Keep current token".into()
+    } else { state.masked_token() };
+    for (value, focused) in [(token, !state.connection_focus), (state.connection_label(), state.connection_focus)] {
+        lines.push(if focused {
+            Line::styled(format!("› {value}▌"), Style::default().fg(Color::Yellow))
+        } else { Line::from(format!("  {value}")) });
+    }
+    lines.push(Line::from("Tab switch field · ←/→ connection"));
+    if state.connection_focus {
+        lines.push(Line::from("Proxy URL example · socks5://127.0.0.1:1080"));
+    } else if !state.updating {
+        lines.push(Line::from("Token scope · read_api to view, api to write."));
+    }
+    if state.step == Step::Validating {
+        lines.push(Line::from("Checking connection…"));
+    } else {
+        lines.push(Line::from(if state.updating { "Enter validate and save · Esc cancel" } else { "Enter continue · Esc back" }));
+        if let Some(error) = &state.error {
+            lines.push(Line::styled(error.as_str(), Style::default().fg(Color::Red)));
+        } else if std::env::var(storage::TOKEN_ENV_VAR).is_ok_and(|v| !v.trim().is_empty()) {
+            lines.push(Line::from("INVOCRA_GITLAB_TOKEN overrides the saved token on restart."));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn render_url(frame: &mut Frame, state: &OnboardingState) {
     let screen = frame.area();
     let form_height = 11;
     let art_height = if screen.width >= invocra::ART_WIDTH
@@ -57,22 +86,17 @@ fn render_field(frame: &mut Frame, state: &OnboardingState, label: &str, value: 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let step_no = if last { "Step 2/3" } else { "Step 1/3" };
-    let hint = if last {
-        "Token needs the `api` scope. Create one at GitLab → Settings → Access Tokens."
-    } else {
-        "Press Enter for the default (https://gitlab.com)."
-    };
-
+    let step_no = "Step 1/3";
+    let hint = "Press Enter for the default (https://gitlab.com).";
     let mut lines = vec![
         Line::from(Span::styled(
             step_no,
             Style::default().add_modifier(Modifier::DIM),
         )),
         Line::from(""),
-        Line::from(format!("{label}:")),
+        Line::from("GitLab URL"),
         Line::from(Span::styled(
-            format!("> {value}▌"),
+            format!("> {}▌", state.url),
             Style::default().fg(Color::Yellow),
         )),
         Line::from(""),

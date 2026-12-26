@@ -9,6 +9,7 @@ pub(crate) mod util;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::Frame;
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::state::{AppState, Focus, Overlay, ScreenMode};
 
@@ -163,13 +164,59 @@ pub(crate) fn log_inner_width(
     )
 }
 
+fn selection(state: &AppState, panels: &PanelAreas) -> Option<String> {
+    if state.overlay != Overlay::None { return None; }
+    let clipped = |name: &str, status: &str, names, statuses| {
+        (util::width(name) > names || util::width(status) > statuses).then(|| format!("{name} · {status}"))
+    };
+    match state.focus {
+        Focus::Projects => {
+            let item = state.selected_item()?;
+            let status = item.pipeline.as_ref().map_or("-", |p| p.status.as_str());
+            let room = panels.projects.width.saturating_sub(2);
+            let statuses = projects_panel::status_room(state, &state.visible_indices(), room);
+            clipped(&item.configured.name, status, room.saturating_sub(statuses + 1), statuses)
+        }
+        Focus::Branches => {
+            let name = &state.selected_branch_item()?.name;
+            (util::width(name) > panels.branches.width.saturating_sub(4).min(32)).then(|| name.clone())
+        }
+        Focus::Detail => {
+            let (_, names, statuses) = detail_panel::job_columns(panels.detail.width.saturating_sub(2),
+                state.active_jobs(), state.active_bridges());
+            if let Some(job) = state.selected_job_item() {
+                clipped(&job.name, job.status.as_str(), names, statuses)
+            } else {
+                let b = state.selected_bridge_item()?;
+                let status = b.downstream_pipeline.as_ref().map_or(&b.status, |p| &p.status);
+                clipped(&detail_panel::bridge_name(b), status.as_str(), names, statuses)
+            }
+        }
+        Focus::MergeRequests => {
+            let mr = state.mr_panel.selected_mr()?;
+            let ci = state.mr_panel.selected_head_pipeline().map_or("-", |p| p.status.as_str());
+            let text = format!("!{} {} · {ci} · {}", mr.iid, mr.title, mr_panel::mr_status(mr));
+            (util::width(&text) > panels.merge_requests.width.saturating_sub(6)).then_some(text)
+        }
+        Focus::Log => None,
+    }
+}
+
+pub(crate) fn dashboard_layout(term: Rect, state: &AppState) -> (PanelAreas, Option<(Rect, Paragraph<'static>)>) {
+    let layout = |rect| panel_areas(rect, state.focus, state.screen_mode, !state.request_hint.is_empty());
+    let areas = layout(term);
+    let Some(text) = selection(state, &areas) else { return (areas, None) };
+    let note = Paragraph::new(text).wrap(Wrap { trim: true }).style(ratatui::style::Color::Cyan);
+    let height = u16::try_from(note.line_count(term.width)).unwrap_or(1).min(term.height.saturating_sub(14).min(4));
+    let mut areas = layout(Rect { height: term.height - height, ..term });
+    let footer = Rect { height, ..areas.help };
+    areas.help.y += height;
+    (areas, Some((footer, note)))
+}
+
 pub(crate) fn render(frame: &mut Frame, state: &AppState) {
-    let areas = panel_areas(
-        frame.area(),
-        state.focus,
-        state.screen_mode,
-        !state.request_hint.is_empty(),
-    );
+    let (areas, selection) = dashboard_layout(frame.area(), state);
+    if let Some((area, note)) = selection { frame.render_widget(note, area); }
 
     projects_panel::render(frame, areas.projects, state);
     branches_panel::render(frame, areas.branches, state);
@@ -181,9 +228,11 @@ pub(crate) fn render(frame: &mut Frame, state: &AppState) {
 
     match &state.overlay {
         Overlay::Help => overlays::render_help(frame),
-        Overlay::Confirm(action) => overlays::render_confirm(frame, action),
+        Overlay::Confirm(action) => overlays::render_confirm(frame, state, action),
+        Overlay::Builds => overlays::render_builds(frame, state),
         Overlay::Variables(view) => overlays::render_variables(frame, view),
         Overlay::VariableValue(view) => overlays::render_value_window(frame, view),
+        Overlay::Issue(view) => view.render(frame),
         Overlay::Chain(view) => overlays::render_chain(frame, view),
         Overlay::Pipelines(view) => overlays::render_pipelines(frame, view),
         Overlay::Environments(view) => overlays::render_environments(frame, view),
@@ -261,6 +310,41 @@ mod tests {
     }
 
     #[test]
+    fn chain_keeps_identifiers_and_selected_details_across_widths() {
+        let mut state = AppState::new(RefreshSources::default());
+        let runs = [("alpha-source", 12, "success"), ("beta-builder", 7, "waiting_for_resource"),
+                    ("charlie-deploy", 8, "failed")].into_iter().map(|(name, iid, status)| {
+            gitlab::PipelineLink {
+                project_id: iid,
+                project: format!("one-sandbox/{name}"),
+                pipeline: serde_json::from_value(serde_json::json!({
+                    "id": 3223314679_u64, "iid": iid, "status": status, "ref": "main", "sha": "abcd1234"
+                })).unwrap(),
+            }
+        }).collect();
+        state.overlay = Overlay::Chain(crate::chain::ChainView {
+            owner: 8, runs, selected: 1, current: 2, loading: false, notice: None,
+        });
+        for w in [36, 52, 128] {
+            let mut terminal = Terminal::new(TestBackend::new(w, 26)).unwrap();
+            terminal.draw(|frame| render(frame, &state)).unwrap();
+            let rows: Vec<String> = terminal.backend().buffer().content.chunks(usize::from(w))
+                .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect()).collect();
+            for (name, id, label) in [("alpha-source", "#12", "success"),
+                ("beta-builder", "#7", if w == 36 { "wait res" } else { "waiting_for_resource" }),
+                ("charlie-deploy", "#8", "failed")]
+            {
+                assert!(rows.iter().any(|r| r.contains(name) && r.contains(id) && r.contains(label)), "{rows:?}");
+            }
+            let screen = rows.join("\n");
+            for term in ["2/3", "one-sandbox/beta-builder", "waiting_for_resource", "Esc"] {
+                assert!(screen.contains(term), "{screen}");
+            }
+            assert_eq!(screen.contains("abcd1234"), w == 128);
+        }
+    }
+
+    #[test]
     fn renders_without_panicking_at_cramped_sizes() {
         let state = AppState::new(RefreshSources::default());
         for (w, h) in [(40, 20), (120, 10), (30, 8)] {
@@ -327,6 +411,7 @@ mod tests {
             loading: false,
             pipelines: vec![
                 gitlab::Pipeline {
+                    tag: None,
                     id: 42,
                     iid: Some(9),
                     status: "success".into(),
@@ -338,6 +423,7 @@ mod tests {
                     sha: None,
                 },
                 gitlab::Pipeline {
+                    tag: None,
                     id: 41,
                     iid: Some(8),
                     status: "failed".into(),
@@ -369,6 +455,7 @@ mod tests {
             project_id: 1,
             job_id: 10,
             job_name: String::from("build"),
+            issue_description: String::new(),
             job_status: String::from("running"),
             lines: vec![String::from("line one"), String::from("line two")],
             raw: vec![String::from("line one"), String::from("line two")],

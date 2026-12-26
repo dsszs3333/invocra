@@ -1,14 +1,21 @@
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::widgets::{Cell, Row, Table, TableState};
 use ratatui::Frame;
 
-use super::util::{panel_block, spinner_frame, status_color, status_icon};
+use super::util::{columns, fit, status_text, status_width, panel_block, spinner_frame, status_color, status_icon};
 use crate::state::{AppState, Focus};
+
+pub(super) fn status_room(state: &AppState, visible: &[usize], room: u16) -> u16 {
+    status_width(visible.iter().filter_map(|&i| state.items[i].pipeline.as_ref().map(|p| &p.status)),
+        room.saturating_sub(13).max(9)).max(9)
+}
 
 pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let visible = state.visible_indices();
-
+    let room = area.width.saturating_sub(2);
+    let status_room = status_room(state, &visible, room);
+    let (widths, name_room) = columns(room, &[0, status_room], &[], 0);
     let rows = visible.iter().map(|&index| {
         let item = &state.items[index];
         let (mut status, color) = item.pipeline.as_ref().map_or_else(
@@ -23,7 +30,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
             },
             |pipeline| {
                 (
-                    format!("{} {}", status_icon(&pipeline.status), pipeline.status),
+                    status_text(&pipeline.status, status_icon(&pipeline.status), status_room),
                     status_color(&pipeline.status),
                 )
             },
@@ -31,11 +38,12 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         // Animated spinner while any action is in flight for this project (covers "run pipeline",
         // which has no pre-existing item row of its own).
         if state.project_has_in_flight(item.configured.id) {
-            status = format!("{} {status}", spinner_frame());
+            status = item.pipeline.as_ref().map_or_else(|| spinner_frame().into(),
+                |p| status_text(&p.status, spinner_frame(), status_room));
         }
 
         Row::new([
-            Cell::from(item.configured.name.as_str()),
+            Cell::from(fit(&item.configured.name, name_room)),
             Cell::from(status).style(Style::default().fg(color)),
         ])
     });
@@ -70,7 +78,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         count
     };
 
-    let table = Table::new(rows, [Constraint::Min(12), Constraint::Length(14)])
+    let table = Table::new(rows, widths)
         .header(Row::new(["Project", "Status"]))
         .block(panel_block(&title, state.focus == Focus::Projects))
         .row_highlight_style(Style::default().bg(Color::Blue).fg(Color::Black));

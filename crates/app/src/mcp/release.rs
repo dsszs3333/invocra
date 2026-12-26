@@ -12,26 +12,7 @@ fn builds(jobs: &[Job], names: &[String]) -> Value {
     if names.is_empty() {
         return json!({"status":"unknown","candidates":jobs.iter().map(summary).collect::<Vec<_>>()});
     }
-    let mut matched = Vec::new();
-    let mut missing = Vec::new();
-    for name in names {
-        let mut found = jobs.iter().filter(|j| j.name == *name);
-        match (found.next(), found.next()) {
-            (Some(job), None) => matched.push(job),
-            _ => missing.push(name),
-        }
-    }
-    let status = if matched.iter().any(|j| j.status == CiStatus::Failed) {
-        "failed"
-    } else if !missing.is_empty() {
-        "unknown"
-    } else if matched.iter().all(|j| j.status == CiStatus::Success) {
-        "success"
-    } else if matched.iter().any(|j| j.status.is_active()) {
-        "in_progress"
-    } else {
-        "incomplete"
-    };
+    let gitlab::builds::Builds { status, matched, missing } = gitlab::builds::assess(jobs, names);
     json!({"status":status,"jobs":matched.into_iter().map(summary).collect::<Vec<_>>(),
            "missing_or_ambiguous":missing})
 }

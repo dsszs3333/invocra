@@ -7,17 +7,24 @@ use ratatui::Frame;
 use gitlab::{Bridge, CiStatus, Job, Pipeline};
 
 use super::util::{
-    format_duration, format_timestamp, panel_block, spinner_frame, status_color, status_icon,
+    columns, fit, status_text, status_width, width, format_duration, format_timestamp, panel_block, spinner_frame, status_color, status_icon,
 };
 use crate::state::{AppState, Focus, ProjectSnapshot};
 
 /// Rows reserved for the pipeline summary above the jobs table.
-const HEADER_HEIGHT: u16 = 6;
+fn header_height(area: Rect) -> u16 {
+    // Leave room for two job rows when the summary and the table compete for space.
+    area.height.saturating_sub(5).clamp(4, 6).min(area.height.saturating_sub(4))
+}
 
 pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let focused = state.focus == Focus::Detail;
     let is_history = state.is_viewing_history();
-    let title = if is_history {
+    let tag_title;
+    let title = if let Some(tag) = state.active_pipeline().filter(|p| p.tag == Some(true)).and_then(|p| p.ref_.as_deref()) {
+        tag_title = format!("[3] Tag {tag}");
+        &tag_title
+    } else if is_history {
         "[3] Pipeline (history)"
     } else {
         "[3] Pipeline"
@@ -42,7 +49,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let view = state.viewed_pipeline_for_selected();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(HEADER_HEIGHT), Constraint::Min(2)])
+        .constraints([Constraint::Length(header_height(area)), Constraint::Min(2)])
         .split(inner);
 
     frame.render_widget(
@@ -90,8 +97,8 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
 /// On-screen rows the jobs table occupies (below the panel border, the summary header block, and
 /// the table's own header row) and how many are visible. Shared with mouse hit-testing.
 pub(crate) fn jobs_layout(area: Rect) -> (Rect, usize) {
-    // Border eats 1 top row, the summary header block `HEADER_HEIGHT`, the table header 1 more.
-    let skip = 1 + HEADER_HEIGHT + 1;
+    // Border eats 1 top row, the summary header, the table header 1 more.
+    let skip = 2 + header_height(area);
     let body = Rect {
         x: area.x.saturating_add(1),
         y: area.y.saturating_add(skip),
@@ -169,17 +176,18 @@ fn header_lines<'a>(
         .and_then(|pipeline| pipeline.created_at.as_deref())
         .map_or_else(|| "-".into(), |ts| format!("{} UTC", format_timestamp(ts)));
 
-    let mut lines = vec![
-        Line::from(Span::styled(
-            title,
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        pipeline_line,
-        Line::from(format!(
-            "{ref_label:<10}{branch}   Commit: {commit}   Duration: {duration}"
-        )),
-        Line::from(format!("Started:  {started}")),
-    ];
+    let mut lines = vec![pipeline_line];
+    if let Some(label) = state.manual_label(project_id) {
+        lines.push(Line::styled(label, Style::default().fg(Color::Yellow)));
+    }
+    if let Some(build) = &state.release.build {
+        lines.push(Line::styled(format!("B Builds · {}", build.result.status), Style::default().fg(Color::Cyan)));
+        lines.push(Line::from(format!("{commit} · {title}")));
+    } else {
+        lines.insert(0, Line::styled(title, Style::default().add_modifier(Modifier::BOLD)));
+        lines.push(Line::from(format!("{ref_label:<10}{branch}   Commit: {commit}   Duration: {duration}")));
+        lines.push(Line::from(format!("Started:  {started}")));
+    }
     if is_history || position.is_some_and(|i| i > 0) {
         let hint = if position.is_some_and(|i| i > 0) {
             "Esc parent · C chain"
@@ -200,6 +208,23 @@ fn header_lines<'a>(
     lines
 }
 
+pub(super) fn job_columns(room: u16, jobs: &[Job], bridges: &[Bridge]) -> (Vec<Constraint>, u16, u16) {
+    let statuses = jobs.iter().map(|j| &j.status).chain(bridges.iter().map(|b|
+        b.downstream_pipeline.as_ref().map_or(&b.status, |d| &d.status)));
+    let status_room = status_width(statuses, room.saturating_sub(13).max(9));
+    let stage = jobs.iter().filter_map(|j| j.stage.as_deref()).map(width).max().unwrap_or(0).clamp(5, 16);
+    let preferred = jobs.iter().map(|j| width(&j.name)).chain(bridges.iter().map(|b| width(&b.name).saturating_add(20)))
+        .max().unwrap_or(0).clamp(12, 38);
+    let (widths, name_room) = columns(room, &[status_room, 0], &[stage, 8], preferred);
+    (widths, name_room, status_room)
+}
+
+pub(super) fn bridge_name(b: &Bridge) -> String {
+    b.downstream_pipeline.as_ref().map_or_else(
+        || format!("{} ⇒ downstream: not created", b.name),
+        |p| format!("{} ⇒ downstream #{}", b.name, p.id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_jobs(
     frame: &mut Frame,
@@ -216,6 +241,7 @@ fn render_jobs(
         return;
     }
 
+    let (widths, name_room, status_room) = job_columns(area.width, jobs, bridges);
     let job_rows = jobs.iter().map(|job| {
         let duration = job.duration.map_or_else(
             || "-".into(),
@@ -238,9 +264,9 @@ fn render_jobs(
             status_icon(&job.status)
         };
         Row::new([
-            Cell::from(format!("{} {}", icon, job.status))
+            Cell::from(status_text(&job.status, icon, status_room))
                 .style(Style::default().fg(status_color(&job.status))),
-            Cell::from(job.name.as_str()),
+            Cell::from(fit(&job.name, name_room)),
             Cell::from(job.stage.as_deref().unwrap_or_default().to_owned()),
             Cell::from(duration),
         ])
@@ -253,14 +279,10 @@ fn render_jobs(
             .downstream_pipeline
             .as_ref()
             .map_or(&bridge.status, |downstream| &downstream.status);
-        let target = bridge.downstream_pipeline.as_ref().map_or_else(
-            || String::from("⇒ downstream: not created"),
-            |downstream| format!("⇒ downstream #{}", downstream.id),
-        );
         Row::new([
-            Cell::from(format!("{} {}", status_icon(status), status))
+            Cell::from(status_text(status, status_icon(status), status_room))
                 .style(Style::default().fg(status_color(status))),
-            Cell::from(format!("{} {target}", bridge.name)),
+            Cell::from(fit(&bridge_name(bridge), name_room)),
             Cell::from(bridge.stage.as_deref().unwrap_or_default().to_owned()),
             Cell::from("-"),
         ])
@@ -272,15 +294,7 @@ fn render_jobs(
     } else {
         Style::default().add_modifier(Modifier::DIM)
     };
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(13),
-            Constraint::Min(12),
-            Constraint::Length(12),
-            Constraint::Length(8),
-        ],
-    )
+    let table = Table::new(rows, widths)
     .header(Row::new(["Status", "Job", "Stage", "Time"]))
     .row_highlight_style(highlight);
 

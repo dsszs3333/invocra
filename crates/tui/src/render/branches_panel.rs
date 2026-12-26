@@ -21,7 +21,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let name = state
         .selected_item()
         .map_or("", |item| item.configured.name.as_str());
-    let title = format!("[2] Branches: {name}");
+    let title = super::util::fit(&format!("[2] Branches: {name}"), area.width.saturating_sub(2));
     let block = panel_block(&title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -66,6 +66,8 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 
     let tracked = state.effective_ref(project_id);
+    let preferred = matching.iter().map(|b| super::util::width(&b.name)).max().unwrap_or(0).saturating_add(2);
+    let (widths, name_room) = super::util::columns(table_area.width, &[0], &[9], preferred.min(32));
     let rows = matching.iter().map(|branch| {
         let is_tracked = tracked.as_deref() == Some(branch.name.as_str());
         let marker = if is_tracked { "●" } else { " " };
@@ -83,7 +85,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         };
         Row::new([
             Cell::from(Span::styled(
-                format!("{marker} {}", branch.name),
+                format!("{marker} {}", super::util::fit(&branch.name, name_room.saturating_sub(2))),
                 name_style,
             )),
             Cell::from(Span::styled(label, Style::default().fg(Color::DarkGray))),
@@ -95,7 +97,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         Style::default().add_modifier(Modifier::DIM)
     };
-    let table = Table::new(rows, [Constraint::Min(10), Constraint::Length(9)])
+    let table = Table::new(rows, widths)
         .row_highlight_style(highlight);
 
     let mut table_state = TableState::default();

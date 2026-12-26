@@ -102,8 +102,15 @@ pub(crate) fn spawn_action(
     instance: usize,
     client: GitLabClient,
     action: Action,
+    review: Option<crate::release::Review>,
 ) {
     tokio::spawn(async move {
+        if let Err(error) = crate::release::verify(&client, &action, review).await {
+            let _ = tx.send(AppEvent::ActionCompleted(ActionReport {
+                instance, action, result: Err(error),
+            })).await;
+            return;
+        }
         let result = match &action {
             Action::RetryPipeline {
                 project_id,

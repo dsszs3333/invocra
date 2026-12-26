@@ -8,6 +8,18 @@ A null pipeline means no matching pipeline for the current tag commit.
 If the tag name is incomplete, use `list_tags` with `search` and a small `limit`.
 If you need more results, pass `next_page` as `page`. Stop at null.
 
+## Create a tag
+
+Only request a tag when the user explicitly asks for one. Confirm the project, tag name and source.
+If the user selected a build, use its full commit SHA. A branch can move after a build.
+Call `create_tag` with `instance`, `project_id`, `tag` and exactly one of `branch` or `sha`.
+Use the full commit ID for `sha`. Include `message` only for an annotated tag.
+Never replace an existing tag. Follow the approval steps in `SKILL.md`.
+Before the call, warn the operator that a tag can start a pipeline or deployment.
+If the branch changed, report the change and ask which commit to use.
+After execution, use `get_tag_pipeline` to check the tag. A pipeline can take time to appear.
+Do not start a manual job without a separate request.
+
 ## Interpret the result
 
 - Use the current tag `sha`. Compare full SHAs before you act. You can shorten them in the report.
@@ -33,7 +45,7 @@ If evidence is missing, inconsistent or stale, stop and explain the gap.
 If the job already started or succeeded, report its status and do not request it again.
 Use the tag pipeline ID and deploy job ID for the action procedure in `SKILL.md`.
 
-After approval, inspect the original pipeline and job. If the tag moved, report the change separately.
+After execution, inspect the original pipeline and job. If the tag moved, report the change separately.
 Do not attribute the original result to the new commit.
 
 ## Example report

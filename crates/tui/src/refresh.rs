@@ -23,7 +23,7 @@ pub(crate) fn describe_gitlab_error(err: &GitLabError) -> String {
 
 fn auth_aware_message(unauthorized: bool, raw: &str) -> String {
     if unauthorized {
-        "Token expired or invalid — re-authenticate: invocra auth login".to_string()
+        "Token expired or invalid. Press A to update it or run invocra auth login.".to_string()
     } else {
         raw.to_string()
     }
@@ -62,6 +62,7 @@ pub(crate) fn spawn_refresh(
     client: GitLabClient,
     sources: RefreshSources,
     ref_overrides: HashMap<u64, String>,
+    selected: tokio::sync::watch::Receiver<Option<u64>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let (group_projects, group_errors) = resolve_group_projects(&client, &sources.groups).await;
@@ -79,8 +80,15 @@ pub(crate) fn spawn_refresh(
             let client = client.clone();
             let ref_override = ref_overrides.get(&entry.id).cloned();
             let semaphore = semaphore.clone();
+            let mut selected = selected.clone();
             tasks.spawn(async move {
-                let _permit = semaphore.acquire_owned().await;
+                // Promote the existing queued fetch without duplicating it or bypassing the HTTP budget.
+                let slot = tokio::select! {
+                    biased;
+                    Ok(_) = selected.wait_for(|id| *id == Some(entry.id)) => None,
+                    permit = semaphore.acquire_owned() => permit.ok(),
+                };
+                let client = if slot.is_none() { client.for_open_pipeline() } else { client };
                 let snapshot =
                     fetch_project_snapshot(client, entry, origin, ref_override, None, None).await;
                 (snapshot, std::time::Instant::now())
@@ -480,7 +488,8 @@ mod tests {
     }
     #[tokio::test]
     async fn full_refresh_limits_parallel_projects_only_when_a_local_budget_is_set() {
-        for (limit, expected) in [(std::num::NonZeroU32::new(u32::MAX), 2), (None, 8)] {
+        let limited = std::num::NonZeroU32::new(u32::MAX);
+        for (limit, selected, expected) in [(limited, None, 2), (limited, Some(8), 3), (None, None, 8)] {
             let server = httpmock::MockServer::start_async().await;
             let metadata = server
                 .mock_async(|when, then| {
@@ -505,6 +514,7 @@ mod tests {
                     groups: vec![],
                 },
                 Default::default(),
+                tokio::sync::watch::channel(selected).1,
             );
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while metadata.calls_async().await < expected {
@@ -551,6 +561,7 @@ mod tests {
                 groups: vec![],
             },
             Default::default(),
+            tokio::sync::watch::channel(None).1,
         );
         let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
             .await

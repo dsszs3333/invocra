@@ -13,10 +13,14 @@ pub type Result<T> = std::result::Result<T, ConfigError>;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid or duplicate MCP permissions for project {0}")]
+    InvalidMcp(u64),
     #[error("invalid or duplicate release rules for project {0}")]
     InvalidRelease(u64),
     #[error("configuration changed or cannot be edited safely. Check [[instance]] and [[instance.release]] and retry")]
     ReleaseEdit,
+    #[error("Cannot update the connection safely. Check the instance in projects.toml and retry.")]
+    ConnectionEdit,
     #[error("failed to resolve home directory")]
     HomeDirUnavailable,
     #[error("failed to create config directory at {path}")]
@@ -192,9 +196,40 @@ pub struct ReleaseRule {
     pub environment: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpRule {
+    pub project_id: u64,
+    pub auto_approve: Vec<String>,
+    pub job_names: Option<Vec<String>>,
+    pub tag_patterns: Option<Vec<String>>,
+}
+
+impl McpRule {
+    fn valid(&self) -> bool {
+        self.project_id > 0 && self.auto_approve.iter().all(|a| matches!(a.as_str(),
+            "play_job" | "retry_job" | "retry_pipeline" | "create_issue" | "add_issue_comment" | "create_tag"))
+            && self.job_names.iter().flatten().all(|s| !s.trim().is_empty())
+            && self.tag_patterns.iter().flatten().all(|s| !s.trim().is_empty()
+                && !s.strip_suffix('*').unwrap_or(s).contains('*'))
+    }
+
+    pub fn allows(&self, action: &str, name: Option<&str>) -> bool {
+        self.auto_approve.iter().any(|a| a == action) && match action {
+            "play_job" | "retry_job" => self.job_names.as_ref().is_none_or(|jobs|
+                jobs.iter().any(|job| Some(job.as_str()) == name)),
+            "create_tag" => self.tag_patterns.as_ref().is_none_or(|patterns| patterns.iter().any(|p|
+                name.is_some_and(|tag| p.strip_suffix('*').map_or(tag == p, |prefix| tag.starts_with(prefix))))),
+            _ => true,
+        }
+    }
+}
+
 /// A single configured GitLab instance: its URL and the projects/groups tracked on it.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct InstanceConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<McpRule>,
     #[serde(rename = "release", default, skip_serializing_if = "Vec::is_empty")]
     pub releases: Vec<ReleaseRule>,
     #[serde(flatten)]
@@ -202,7 +237,7 @@ pub struct InstanceConfig {
     pub url: String,
     /// Optional HTTP/HTTPS/SOCKS5 proxy this instance's requests route through, e.g.
     /// `socks5://127.0.0.1:1080`. Lets a VPN-only instance use a tunnel without forcing the others
-    /// through it. Absent = direct connection.
+    /// through it. Omit to inherit environment proxies, or use `"direct"` to bypass them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     /// Opt-in to sending the token over a plaintext `http://` URL. Off by default so a typo or
@@ -277,6 +312,7 @@ impl RawConfig {
             let url = self.gitlab_url.ok_or(ConfigError::EmptyInstanceUrl)?;
             return Ok(AppConfig {
                 instances: vec![InstanceConfig {
+                    mcp: Vec::new(),
                     releases: Vec::new(),
                     requests: Default::default(),
                     url,
@@ -304,6 +340,9 @@ pub fn upsert_instance(config: &mut AppConfig, mut instance: InstanceConfig) {
         .find(|candidate| candidate.url == instance.url)
     {
         // Project discovery and the picker only replace selections.
+        if instance.mcp.is_empty() {
+            instance.mcp = std::mem::take(&mut existing.mcp);
+        }
         if instance.releases.is_empty() {
             instance.releases = std::mem::take(&mut existing.releases);
         }
@@ -328,8 +367,7 @@ impl AppConfig {
             .resolve(self.settings.requests)
     }
 
-    /// The proxy configured for `url`, if that instance exists and sets one. Used to carry an
-    /// instance's proxy across config rewrites that don't collect one (wizard, discovery).
+    /// Preserve the per-instance route during project discovery and config rewrites.
     pub fn proxy_for(&self, url: &str) -> Option<String> {
         self.instances
             .iter()
@@ -370,6 +408,12 @@ impl AppConfig {
             }
             check_url_scheme(url, instance.allow_insecure_http)?;
             let mut ids = std::collections::HashSet::new();
+            for rule in &instance.mcp {
+                if !rule.valid() || !ids.insert(rule.project_id) {
+                    return Err(ConfigError::InvalidMcp(rule.project_id));
+                }
+            }
+            ids.clear();
             for rule in &instance.releases {
                 let mut names = std::collections::HashSet::new();
                 if rule.project_id == 0 || !ids.insert(rule.project_id)
@@ -537,6 +581,37 @@ fn write_config(raw: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Change just the selected instance's route, preserving comments and unrelated settings.
+pub fn save_proxy(path: &Path, url: &str, proxy: Option<&str>) -> Result<()> {
+    use toml_edit::{value, DocumentMut, Item};
+    let raw = fs::read_to_string(path).map_err(|source| ConfigError::ReadConfig {
+        path: path.to_path_buf(), source,
+    })?;
+    let mut doc = raw.parse::<DocumentMut>().map_err(|_| ConfigError::ConnectionEdit)?;
+    if doc.contains_key("gitlab_url") {
+        // The legacy flat format cannot express per-instance routes.
+        let mut cfg = load_config_from_path(path)?;
+        let item = cfg.instances.iter_mut().find(|i| i.url == url).ok_or(ConfigError::ConnectionEdit)?;
+        item.proxy = proxy.map(str::to_owned);
+        return save_config_to_path(&cfg, path);
+    }
+    let instance = doc.get_mut("instance").and_then(Item::as_array_of_tables_mut)
+        .and_then(|items| items.iter_mut().find(|i| i.get("url").and_then(Item::as_str) == Some(url)))
+        .ok_or(ConfigError::ConnectionEdit)?;
+    if let Some(address) = proxy {
+        instance.insert("proxy", value(address));
+    } else {
+        instance.remove("proxy");
+    }
+    let edited = doc.to_string();
+    let parsed: RawConfig = toml::from_str(&edited).map_err(|_| ConfigError::ConnectionEdit)?;
+    parsed.into_app_config()?.validate()?;
+    if fs::read_to_string(path).as_deref().ok() != Some(&raw) {
+        return Err(ConfigError::ConnectionEdit);
+    }
+    write_config(&edited, path)
+}
+
 impl ReleaseRule {
     pub fn preview(&self) -> Result<String> {
         toml::to_string(self).map_err(|source| ConfigError::SerializeConfig { source })
@@ -596,6 +671,32 @@ mod tests {
     };
 
     #[test]
+    fn proxy_edit_preserves_comments_and_other_instances() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("projects.toml");
+        let text = r#"# keep
+[[instance]]
+url = "https://one.example"
+[[instance.project]]
+name = "app"
+id = 41
+[[instance]]
+url = "https://two.example"
+proxy = "http://proxy.example:8080"
+"#;
+        fs::write(&path, text).unwrap();
+        let url = "https://one.example";
+        for route in [Some("direct"), Some("socks5://localhost:1080"), None] {
+            super::save_proxy(&path, url, route).unwrap();
+            let config = load_config_from_path(&path).unwrap();
+            assert_eq!(config.proxy_for(url).as_deref(), route);
+            assert_eq!(config.instances[0].projects[0].id, 41);
+            assert_eq!(config.instances[1].proxy.as_deref(), Some("http://proxy.example:8080"));
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[test]
     fn release_edit_preserves_other_instances_and_detects_concurrent_changes() {
         let home = tempdir().unwrap();
         let path = home.path().join("projects.toml");
@@ -626,6 +727,36 @@ deploy_job = "other"
         let cfg = load_config_from_path(&path).unwrap();
         assert_eq!(cfg.instances[0].releases, vec![rule]);
         assert_eq!(cfg.instances[1].releases[0].deploy_job.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn mcp_rules_preserve_project_filters_and_reject_invalid_settings() {
+        let home = tempdir().unwrap();
+        let path = home.path().join("projects.toml");
+        fs::write(&path, r#"
+            [[instance]]
+            url = "https://gitlab.example"
+            [[instance.mcp]]
+            project_id = 42
+            auto_approve = ["retry_job","create_tag"]
+            job_names = ["build"]
+            tag_patterns = ["rc-*","canary"]
+        "#).unwrap();
+        let mut config = load_config_from_path(&path).unwrap();
+        let mut selection = config.instances[0].clone();
+        selection.mcp.clear();
+        super::upsert_instance(&mut config, selection);
+        super::save_config_to_path(&config, &path).unwrap();
+        let mut saved = load_config_from_path(&path).unwrap();
+        let rule = &mut saved.instances[0].mcp[0];
+        assert!(rule.allows("retry_job",Some("build")));
+        assert!(!rule.allows("retry_job",Some("deploy")));
+        assert!(!rule.allows("play_job",Some("build")));
+        assert!(rule.allows("create_tag",Some("rc-1")));
+        assert!(rule.allows("create_tag",Some("canary")));
+        assert!(!rule.allows("create_tag",Some("canary2")));
+        rule.auto_approve.push("typo".into());
+        assert!(matches!(saved.validate(),Err(ConfigError::InvalidMcp(42))));
     }
 
     #[test]
@@ -673,6 +804,7 @@ id = 42
             config,
             AppConfig {
                 instances: vec![InstanceConfig {
+                    mcp: Vec::new(),
                     releases: Vec::new(),
                     requests: Default::default(),
                     url: "https://gitlab.com".into(),
@@ -853,6 +985,7 @@ path = "my-org"
         let config = AppConfig {
             instances: vec![
                 InstanceConfig {
+                    mcp: Vec::new(),
                     releases: Vec::new(),
                     requests: Default::default(),
                     url: "https://gitlab.example.com".into(),
@@ -869,6 +1002,7 @@ path = "my-org"
                     }],
                 },
                 InstanceConfig {
+                    mcp: Vec::new(),
                     releases: Vec::new(),
                     requests: Default::default(),
                     url: "https://git.corp".into(),
@@ -912,6 +1046,7 @@ path = "my-org"
     fn validate_rejects_plaintext_http_without_optin() {
         let config = AppConfig {
             instances: vec![InstanceConfig {
+                mcp: Vec::new(),
                 releases: Vec::new(),
                 requests: Default::default(),
                 url: "http://git.local".into(),

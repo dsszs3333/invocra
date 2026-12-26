@@ -11,6 +11,9 @@ auto_refresh = true # false disables background status and log polling.
 
 [[instance]]
 url = "https://gitlab.com"
+# Omit proxy to use the environment, or choose one setting per instance.
+# proxy = "direct"
+# proxy = "socks5://127.0.0.1:1080"
 # Optional per-instance overrides (omit to inherit settings):
 # requests_per_minute = 100
 # auto_refresh = false
@@ -41,3 +44,10 @@ id = 77777
 # build_jobs = ["app_prod", "web_prod"]
 # deploy_job = "deploy_prod"
 # environment = "prod"
+
+# Optional automatic actions with --allow-write. The --yolo flag bypasses these filters.
+# [[instance.mcp]]
+# project_id = 12345
+# auto_approve = ["create_issue", "retry_job", "create_tag"]
+# job_names = ["build", "test"]
+# tag_patterns = ["rc-*"]

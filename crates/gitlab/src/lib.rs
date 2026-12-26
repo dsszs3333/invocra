@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::instrument;
 
+pub mod builds;
 mod chain;
+pub mod issues;
 pub use chain::{PipelineChain, PipelineLink};
 mod demo;
 mod http;
@@ -21,6 +23,8 @@ pub type Result<T> = std::result::Result<T, GitLabError>;
 
 #[derive(Debug, Error)]
 pub enum GitLabError {
+    #[error("{0}")]
+    Issue(&'static str),
     #[error("invalid built-in demo data")]
     DemoData {
         #[from]
@@ -35,6 +39,8 @@ pub enum GitLabError {
         #[source]
         source: reqwest::header::InvalidHeaderValue,
     },
+    #[error("Invalid proxy. Use an HTTP, HTTPS or SOCKS5 URL with a host and port.")]
+    InvalidProxy,
     #[error("failed to construct GitLab HTTP client")]
     BuildClient {
         #[source]
@@ -136,7 +142,7 @@ impl GitLabClient {
     ///
     /// `proxy` routes this instance's traffic through an HTTP/HTTPS/SOCKS5 proxy (e.g.
     /// `socks5://127.0.0.1:1080`), so a VPN-only instance can use a tunnel without forcing every
-    /// other instance through it. `None` connects directly (respecting system proxy env vars).
+    /// other instance through it. `None` inherits the environment. `Some("direct")` bypasses proxies.
     ///
     /// # Errors
     ///
@@ -327,7 +333,9 @@ impl GitLabClient {
     /// Returns an error if either GitLab request fails or cannot be decoded.
     pub async fn get_tag_pipeline(&self, project_id: u64, name: &str) -> Result<Option<Pipeline>> {
         let sha = self.tag_sha(project_id, name).await?;
-        self.pipeline_at_sha(project_id, name, &sha, true).await
+        let mut run = self.pipeline_at_sha(project_id, name, &sha, true).await?;
+        if let Some(p) = &mut run { p.tag = Some(true); }
+        Ok(run)
     }
 
     pub async fn list_tags_page(
@@ -341,11 +349,25 @@ impl GitLabClient {
         client.get_page(&path, page).await
     }
 
+    pub async fn branch_head(&self, project_id: u64, branch: &str) -> Result<(String, String)> {
+        let branch = urlencoding::encode(branch);
+        let head: BranchHead = self.get_json(&format!(
+            "/api/v4/projects/{project_id}/repository/branches/{branch}"
+        )).await?;
+        Ok((head.name, head.commit.id))
+    }
+
+    pub async fn commit_sha(&self, project_id: u64, sha: &str) -> Result<String> {
+        let sha = urlencoding::encode(sha);
+        let commit: CommitId = self.get_json(&format!(
+            "/api/v4/projects/{project_id}/repository/commits/{sha}"
+        )).await?;
+        Ok(commit.id)
+    }
+
     pub async fn tag_sha(&self, project_id: u64, name: &str) -> Result<String> {
         #[derive(Deserialize)]
-        struct TagRef { commit: Commit }
-        #[derive(Deserialize)]
-        struct Commit { id: String }
+        struct TagRef { commit: CommitId }
 
         // An annotated tag's target can be the tag object rather than its commit.
         let tag = urlencoding::encode(name);
@@ -430,7 +452,7 @@ impl GitLabClient {
         Err(GitLabError::Pagination { reason: "deployment lookup exceeded 10 pages" })
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip(self, message))]
     /// Creates a tag pointing at `ref_`. A non-empty `message` makes it an annotated tag.
     ///
     /// # Errors
@@ -444,15 +466,12 @@ impl GitLabClient {
         ref_: &str,
         message: &str,
     ) -> Result<Tag> {
-        let mut path = format!(
-            "/api/v4/projects/{project_id}/repository/tags?tag_name={}&ref={}",
-            urlencoding::encode(tag_name),
-            urlencoding::encode(ref_)
-        );
+        let Backend::Http(http) = &self.backend else { return Err(GitLabError::DemoAction) };
+        let mut body = serde_json::json!({"tag_name": tag_name, "ref": ref_});
         if !message.is_empty() {
-            path.push_str(&format!("&message={}", urlencoding::encode(message)));
+            body["message"] = serde_json::json!(message);
         }
-        self.post_json(&path).await
+        http.post_body(&format!("/api/v4/projects/{project_id}/repository/tags"), Some(&body)).await
     }
 
     #[instrument(skip(self))]
@@ -1081,6 +1100,8 @@ pub struct CurrentUser {
 /// Pipeline summary returned by GitLab.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Pipeline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<bool>,
     pub id: u64,
     #[serde(default)]
     pub iid: Option<u64>,
@@ -1108,6 +1129,12 @@ pub struct Branch {
     #[serde(default)]
     pub default: bool,
 }
+
+#[derive(Deserialize)]
+struct CommitId { id: String }
+
+#[derive(Deserialize)]
+struct BranchHead { name: String, commit: CommitId }
 
 /// A project tag returned by `GET /projects/:id/repository/tags`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -1918,9 +1945,7 @@ mod tests {
             .mock_async(|when, then| {
                 when.method(httpmock::Method::POST)
                     .path("/api/v4/projects/7/repository/tags")
-                    .query_param("tag_name", "v2.0.0")
-                    .query_param("ref", "feature/x")
-                    .query_param("message", "release notes");
+                    .json_body(serde_json::json!({"tag_name":"v2.0.0","ref":"feature/x","message":"release notes"}));
                 then.status(201)
                     .json_body(serde_json::json!({"name": "v2.0.0", "message": "release notes"}));
             })
@@ -1943,9 +1968,7 @@ mod tests {
             .mock_async(|when, then| {
                 when.method(httpmock::Method::POST)
                     .path("/api/v4/projects/7/repository/tags")
-                    .query_param("tag_name", "v2.0.0")
-                    .query_param("ref", "main")
-                    .query_param_missing("message");
+                    .json_body(serde_json::json!({"tag_name":"v2.0.0","ref":"main"}));
                 then.status(201)
                     .json_body(serde_json::json!({"name": "v2.0.0"}));
             })
@@ -2122,6 +2145,32 @@ mod tests {
         assert_eq!(variables[0].key, "A");
         assert!(variables[0].masked);
         assert_eq!(variables[1].environment_scope.as_deref(), Some("prod"));
+    }
+
+    #[tokio::test]
+    async fn proxy_and_direct_clients_keep_separate_routes_for_api_logs_and_archives() {
+        let origin = httpmock::MockServer::start_async().await;
+        let proxy = httpmock::MockServer::start_async().await;
+        let address = proxy.base_url();
+        for (server, route, label) in [(&proxy, address.as_str(), "via-proxy"), (&origin, "direct", "direct")] {
+            let client = super::GitLabClient::new(origin.base_url(), "test", Some(route)).unwrap();
+            server.mock_async(|when, then| {
+                when.path("/api/v4/user").header("PRIVATE-TOKEN", "test");
+                then.json_body(serde_json::json!({"username":label}));
+            }).await;
+            for suffix in ["trace", "artifacts"] {
+                server.mock_async(|when, then| {
+                    when.path(format!("/api/v4/projects/1/jobs/2/{suffix}")).header("PRIVATE-TOKEN", "test");
+                    then.body(label);
+                }).await;
+            }
+            assert_eq!(client.get_current_user().await.unwrap().username, label);
+            assert_eq!(client.get_job_trace(1, 2).await.unwrap(), label);
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("archive.zip");
+            client.download_job_artifacts(1, 2, &file).await.unwrap();
+            assert_eq!(std::fs::read_to_string(file).unwrap(), label);
+        }
     }
 
     #[tokio::test]

@@ -26,7 +26,9 @@ use tracing::{error, warn};
 mod actions;
 mod cache;
 mod chain;
+mod issues;
 mod demo;
+mod release;
 mod input;
 mod onboarding;
 mod picker;
@@ -53,6 +55,8 @@ use state::{AppState, Focus, Overlay, TraceFetchRequest};
 /// One configured GitLab instance, ready for the dashboard: an authenticated client and the
 /// projects and groups it tracks. The app builds one per `[[instance]]` in the config.
 pub struct InstanceRuntime {
+    pub proxy: Option<String>,
+    pub releases: Vec<config::ReleaseRule>,
     pub request_overrides: config::RequestSettings,
     pub url: String,
     pub client: GitLabClient,
@@ -61,6 +65,7 @@ pub struct InstanceRuntime {
 
 /// Per-instance runtime backing one tab: its url, client, sources, and offline cache store.
 struct InstanceMeta {
+    releases: Vec<config::ReleaseRule>,
     request_overrides: config::RequestSettings,
     url: String,
     client: GitLabClient,
@@ -73,6 +78,7 @@ struct InstanceMeta {
 enum Outcome {
     Quit,
     AddInstance,
+    UpdateToken,
 }
 
 /// Holds every configured instance and the single active [`AppState`]. Only the active tab has live
@@ -97,6 +103,7 @@ struct Dashboard {
     full_refresh: Option<(u64, tokio::task::AbortHandle)>,
     trace_task: Option<(state::TraceFetchRequest, bool, tokio::task::AbortHandle)>,
     trace_interval: Duration,
+    settled_project: tokio::sync::watch::Sender<Option<u64>>,
     open_details_key: Option<(u64, u64)>,
     open_details_generation: u64,
     open_details_task: Option<tokio::task::AbortHandle>,
@@ -138,6 +145,7 @@ impl Dashboard {
                 ))
             };
             metas.push(InstanceMeta {
+                releases: inst.releases,
                 request_overrides: inst.request_overrides,
                 url: inst.url,
                 client: inst.client,
@@ -157,6 +165,7 @@ impl Dashboard {
             refreshes: HashMap::new(),
             full_refresh: None,
             trace_task: None,
+            settled_project: tokio::sync::watch::channel(None).0,
             open_details_key: None,
             open_details_generation: 0,
             open_details_task: None,
@@ -226,6 +235,7 @@ impl Dashboard {
         if let Some(task) = self.chain_task.take() {
             task.abort();
         }
+        self.settled_project.send_replace(None);
         self.open_details_key = None;
         if let Some(task) = self.open_details_task.take() {
             task.abort();
@@ -272,6 +282,16 @@ impl Dashboard {
         self.trace_task = Some((request, delay.is_some(), task.abort_handle()));
     }
 
+    fn sync_selection(&mut self, tx: &mpsc::Sender<AppEvent>) {
+        let client = self.active_client().clone();
+        if !client.auto_refresh() || self.state.focus == Focus::Branches
+            || *self.settled_project.borrow() == self.state.selected_project_id
+        {
+            maybe_fetch_branches(&mut self.state, tx, self.instance_generation, &client);
+        }
+        self.state.sync_release(tx, self.instance_generation, &client);
+    }
+
     fn cancel_obsolete_trace(&mut self) {
         let obsolete = self
             .trace_task
@@ -304,6 +324,7 @@ impl Dashboard {
             self.active_client().background(),
             self.state.refresh_sources().clone(),
             self.state.ref_overrides.clone(),
+            self.settled_project.subscribe(),
         );
         self.full_refresh = Some((generation, task.abort_handle()));
     }
@@ -510,6 +531,7 @@ impl Dashboard {
         self.state_dirty = false;
         let target = if let Some(idx) = self.metas.iter().position(|meta| meta.url == rt.url) {
             // Re-configuring an existing instance: refresh its client and sources, keep its cache.
+            self.metas[idx].releases = rt.releases;
             self.metas[idx].request_overrides = rt.request_overrides;
             self.metas[idx].client = rt.client;
             self.metas[idx].sources = rt.sources;
@@ -519,6 +541,7 @@ impl Dashboard {
                 .context("failed to resolve dashboard cache path")?;
             self.labels.push(cache::instance_label(&rt.url));
             self.metas.push(InstanceMeta {
+                releases: rt.releases,
                 request_overrides: rt.request_overrides,
                 url: rt.url,
                 client: rt.client,
@@ -568,6 +591,7 @@ fn load_state_for(
         }
     };
     state.instance_url = cache::cache_identity(&meta.url).to_string();
+    state.release.rules.clone_from(&meta.releases);
     state.instance_labels = labels.to_vec();
     state.active_instance = active;
     state.notifications_enabled = notifications_enabled;
@@ -679,6 +703,7 @@ enum AppEvent {
         result:
             std::result::Result<(gitlab::Pipeline, Vec<gitlab::Job>, Vec<gitlab::Bridge>), String>,
     },
+    IssueReady { instance: usize, generation: u64, result: issues::Response },
     ChainLoaded {
         instance: usize,
         generation: u64,
@@ -690,6 +715,7 @@ enum AppEvent {
         project_id: u64,
         result: std::result::Result<Vec<gitlab::Tag>, String>,
     },
+    Release(release::Update),
     TagPipelineLoaded {
         generation: u64,
         instance: usize,
@@ -787,8 +813,10 @@ pub async fn run_dashboard(
         };
         match outcome {
             Outcome::Quit => return Ok(()),
-            Outcome::AddInstance => {
-                add_instances_via_wizard(&mut dashboard).await?;
+            Outcome::AddInstance | Outcome::UpdateToken => {
+                let active = matches!(outcome, Outcome::UpdateToken)
+                    .then(|| dashboard.metas[dashboard.active].url.clone());
+                add_instances_via_wizard(&mut dashboard, active).await?;
                 dashboard.state = load_state_for(
                     &dashboard.metas[dashboard.active],
                     &dashboard.labels,
@@ -802,33 +830,42 @@ pub async fn run_dashboard(
 
 /// Suspends into the setup wizard to add one or more instances, persists them to the config, and
 /// makes the last one the active tab. Cancelling adds nothing.
-async fn add_instances_via_wizard(dashboard: &mut Dashboard) -> Result<()> {
-    let Some(added) = onboarding::run_onboarding(None).await? else {
+async fn add_instances_via_wizard(dashboard: &mut Dashboard, active: Option<String>) -> Result<()> {
+    let cfg = config::load_config()?;
+    let Some(added) = onboarding::dashboard_wizard(&cfg, active).await? else {
         return Ok(());
     };
     // Merge into the existing config (don't clobber other instances on a transient read error).
     let mut cfg = config::load_config()?;
+    let mut changed = false;
     for rt in &added {
-        // Keep any proxy already set for this url; the wizard doesn't collect one.
-        let proxy = cfg.proxy_for(&rt.url);
-        let allow_insecure_http = cfg.allow_insecure_http_for(&rt.url);
-        let requests = cfg.request_overrides_for(&rt.url);
+        if let Some(item) = cfg.instances.iter_mut().find(|i| i.url == rt.url) {
+            if item.proxy != rt.proxy {
+                config::save_proxy(&config::config_path()?, &rt.url, rt.proxy.as_deref())?;
+                item.proxy.clone_from(&rt.proxy);
+            }
+            continue;
+        }
+        changed = true;
         config::upsert_instance(
             &mut cfg,
             config::InstanceConfig {
+                mcp: Vec::new(),
                 releases: Vec::new(),
-                requests,
+                requests: Default::default(),
                 url: rt.url.clone(),
-                proxy,
-                allow_insecure_http,
+                proxy: rt.proxy.clone(),
+                allow_insecure_http: false,
                 projects: rt.sources.projects.clone(),
                 groups: rt.sources.groups.clone(),
             },
         );
     }
-    config::save_config(&cfg)?;
+    if changed { config::save_config(&cfg)?; }
     for mut rt in added {
         let requests = cfg.requests_for(&rt.url);
+        rt.releases = cfg.instances.iter().find(|i| i.url == rt.url)
+            .map(|i| i.releases.clone()).unwrap_or_default();
         rt.request_overrides = cfg.request_overrides_for(&rt.url);
         rt.client = rt
             .client
@@ -853,9 +890,7 @@ async fn run_loop(
         refresh_open_details(dashboard, &tx);
         dashboard.cancel_obsolete_trace();
         update_request_status(dashboard);
-        let active = dashboard.instance_generation;
-        let active_client = dashboard.active_client().clone();
-        maybe_fetch_branches(&mut dashboard.state, &tx, active, &active_client);
+        dashboard.sync_selection(&tx);
         if let Err(err) = terminal.draw(|frame| render(frame, &dashboard.state)) {
             break Err(err.into());
         }
@@ -886,6 +921,7 @@ async fn run_loop(
             continue;
         };
         match event {
+            AppEvent::Release(update) => dashboard.state.release.apply(update, dashboard.instance_generation),
             AppEvent::Input(event) => {
                 // Mouse hit-testing needs the screen rect the last frame was drawn into.
                 let area = terminal
@@ -934,7 +970,7 @@ async fn run_loop(
             | AppEvent::EnvironmentsLoaded { .. }
             | AppEvent::PipelineJobsLoaded { .. }
             | AppEvent::TagPipelineLoaded { .. }
-            | AppEvent::ChainLoaded { .. }
+            | AppEvent::IssueReady { .. } | AppEvent::ChainLoaded { .. }
             | AppEvent::TagsLoaded { .. }
             | AppEvent::TagCreated { .. }
             | AppEvent::MergeRequestsLoaded { .. }
@@ -1029,6 +1065,7 @@ fn handle_refresh_event(
                 && generation == dashboard.open_details_generation
                 && dashboard.open_details_key == Some(key)
             {
+                dashboard.settled_project.send_replace(Some(key.0));
                 fetch_open_details(dashboard, tx, key);
             }
         }
@@ -1179,6 +1216,11 @@ fn handle_list_event(event: AppEvent, dashboard: &mut Dashboard) -> Option<AppEv
                     &mut view.error,
                 );
                 apply_list_result(result, list);
+            }
+        }
+        AppEvent::IssueReady { instance, generation, result } => {
+            if instance == dashboard.instance_generation && generation == dashboard.state.issue_generation {
+                dashboard.state.issue_result(result);
             }
         }
         AppEvent::ChainLoaded { instance, generation, result } => {
@@ -1504,6 +1546,7 @@ fn refresh_open_details(dashboard: &mut Dashboard, tx: &mpsc::Sender<AppEvent>) 
             }
         }
     }
+    dashboard.settled_project.send_replace(None);
     dashboard.open_details_key = key;
     dashboard.open_details_generation += 1;
     let generation = dashboard.open_details_generation;
@@ -1940,8 +1983,17 @@ fn handle_pipeline_jobs_loaded(
     let initial = view.details_updated_at.is_none();
     view.loading = false;
     match result {
-        Ok((pipeline, jobs, bridges)) => {
+        Ok((pipeline, jobs, _)) if view.pipeline.tag == Some(true) && (
+            pipeline.id != pipeline_id || pipeline.sha != view.pipeline.sha
+            || pipeline.ref_ != view.pipeline.ref_ || pipeline.tag == Some(false)
+            || (!initial && view.jobs.iter().any(|old| !jobs.iter().any(|j| j.id == old.id && j.name == old.name)))
+        ) => {
+            view.error = Some("Pipeline or job changed. Reopen tag (T)".into());
+            view.bridges.clear();
+        }
+        Ok((mut pipeline, jobs, bridges)) => {
             view.details_updated_at = Some(Instant::now());
+            pipeline.tag = pipeline.tag.or(view.pipeline.tag);
             view.pipeline = pipeline;
             view.jobs = jobs;
             view.bridges = bridges;
@@ -1982,6 +2034,9 @@ fn handle_input(
             let hint = !dashboard.state.request_hint.is_empty();
             if let Some(view) = &mut dashboard.state.log {
                 view.viewport_height = render::log_inner_height(term_area, focus, mode, hint);
+            }
+            if let Overlay::Issue(form) = &mut dashboard.state.overlay {
+                form.update_viewport(term_area);
             }
             input::apply_key(&mut dashboard.state, key)
         }
@@ -2028,6 +2083,7 @@ fn handle_command(
     match command {
         Command::Quit => return Some(Outcome::Quit),
         Command::AddInstance => return Some(Outcome::AddInstance),
+        Command::UpdateToken => return Some(Outcome::UpdateToken),
         Command::SwitchInstance { delta } => {
             if dashboard.switch(delta) {
                 dashboard.start_full_refresh(tx);
@@ -2038,23 +2094,17 @@ fn handle_command(
             spawn_project_refresh(dashboard, tx, project_id, Duration::ZERO)
         }
         Command::ScanRunning => scan_running_pipelines(dashboard, tx),
-        Command::Dispatch(action) => spawn_action(tx.clone(), instance, client.clone(), action),
-        Command::FetchTrace {
-            project_id,
-            job_id,
-            generation,
-        } => dashboard.fetch_trace(
-            tx,
-            TraceFetchRequest {
-                project_id,
-                job_id,
-                generation,
-            },
-            None,
-        ),
+        Command::Dispatch(action) => {
+            let client = client.clone();
+            spawn_action(tx.clone(), instance, client, action, dashboard.state.release.review.take());
+        }
+        Command::FetchTrace { project_id, job_id, generation } => {
+            dashboard.fetch_trace(tx, TraceFetchRequest { project_id, job_id, generation }, None);
+        }
         Command::FetchVariables { project_id } => {
             spawn_variables_fetch(tx.clone(), instance, client.clone(), project_id)
         }
+        Command::Issue(task) => task.spawn(client.clone(), tx.clone(), instance, dashboard.state.issue_generation),
         Command::FetchChain { project_id, pipeline_id } => {
             dashboard.chain_task = Some(chain::fetch(
                 client.clone(), tx.clone(), instance, dashboard.state.chain_generation, project_id, pipeline_id,
@@ -2120,6 +2170,7 @@ fn handle_command(
 
 /// Refreshes the MR panel and the active dashboard.
 fn refresh_dashboard(dashboard: &mut Dashboard, tx: &mpsc::Sender<AppEvent>) {
+    dashboard.state.release.build = None;
     dashboard.state.mr_panel.reset();
     for command in input::focus_mr_refresh(&mut dashboard.state) {
         if let Command::FetchMergeRequests { scope, project_id } = command {
@@ -2251,13 +2302,7 @@ fn value_select_extend(state: &mut AppState, term_area: Rect, point: Position) -
 /// pane so `y` can copy it. Returns whether the press was consumed by the log.
 fn log_select_start(state: &mut AppState, term_area: Rect, point: Position) -> bool {
     let Some((body, offset)) = state.log.as_ref().and_then(|view| {
-        render::overlays::log_body(
-            term_area,
-            state.focus,
-            state.screen_mode,
-            !state.request_hint.is_empty(),
-            view,
-        )
+        render::overlays::log_body(render::dashboard_layout(term_area, state).0.log, view)
     }) else {
         return false;
     };
@@ -2287,13 +2332,7 @@ fn log_select_extend(state: &mut AppState, term_area: Rect, point: Position) {
         return;
     }
     let Some((body, offset)) = state.log.as_ref().and_then(|view| {
-        render::overlays::log_body(
-            term_area,
-            state.focus,
-            state.screen_mode,
-            !state.request_hint.is_empty(),
-            view,
-        )
+        render::overlays::log_body(render::dashboard_layout(term_area, state).0.log, view)
     }) else {
         return;
     };
@@ -2343,13 +2382,15 @@ fn handle_scroll(down: bool, state: &mut AppState, term_area: Rect, point: Posit
             }
             return;
         }
-        // Help/Confirm/ActionMenu/Tags don't scroll; swallow the event so it doesn't leak to panels.
-        Overlay::Help | Overlay::Confirm(_) | Overlay::ActionMenu(_) | Overlay::Tags(_) => return,
+        Overlay::Builds | Overlay::Confirm(_) => {
+            state.release.scroll(down);
+            return;
+        }
+        Overlay::Help | Overlay::ActionMenu(_) | Overlay::Issue(_) | Overlay::Tags(_) => return,
         Overlay::None => {}
     }
 
-    let hint = !state.request_hint.is_empty();
-    let areas = render::panel_areas(term_area, state.focus, state.screen_mode, hint);
+    let (areas, _) = render::dashboard_layout(term_area, state);
     if areas.log.contains(point) {
         state.scroll_log(down, MOUSE_LOG_SCROLL_STEP);
     } else if areas.merge_requests.contains(point) {
@@ -2389,7 +2430,7 @@ fn click_overlay(state: &mut AppState, term_area: Rect, point: Position, double:
             activate_if(state, double && hit.is_some())
         }
         Overlay::Chain(view) => {
-            let body = render::overlays::chain_body(term_area, view.runs.len());
+            let body = render::overlays::chain_body(term_area, view);
             let hit = hit_row(body, view.selected, view.runs.len(), point);
             if let Some(index) = hit {
                 view.selected = index;
@@ -2416,8 +2457,10 @@ fn click_overlay(state: &mut AppState, term_area: Rect, point: Position, double:
         Overlay::VariableValue(_)
         | Overlay::Environments(_)
         | Overlay::Help
+        | Overlay::Builds
         | Overlay::Confirm(_)
         | Overlay::ActionMenu(_)
+        | Overlay::Issue(_)
         | Overlay::None => Vec::new(),
     }
 }
@@ -2438,8 +2481,7 @@ fn handle_click(state: &mut AppState, term_area: Rect, point: Position) -> Vec<C
         return click_overlay(state, term_area, point, double);
     }
 
-    let hint = !state.request_hint.is_empty();
-    let areas = render::panel_areas(term_area, state.focus, state.screen_mode, hint);
+    let (areas, _) = render::dashboard_layout(term_area, state);
     let (projects_body, _) = render::projects_panel::body_layout(areas.projects);
     if let Some(index) = hit_row(
         projects_body,
@@ -2746,6 +2788,7 @@ mod tests {
         };
         let metas = (0..2)
             .map(|index| super::InstanceMeta {
+                releases: Vec::new(),
                 request_overrides: Default::default(),
                 url: format!("https://git{index}.example"),
                 client: gitlab::GitLabClient::new(
@@ -2770,6 +2813,7 @@ mod tests {
             refreshes: Default::default(),
             full_refresh: None,
             trace_task: None,
+            settled_project: tokio::sync::watch::channel(None).0,
             open_details_key: None,
             open_details_generation: 0,
             open_details_task: None,

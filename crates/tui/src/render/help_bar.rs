@@ -62,7 +62,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         ""
     };
     let hints = match state.focus {
-        Focus::Projects => format!("j/k move  tab panel  / filter  g running  N run  R retry  c cancel  v vars  r refresh  a add{inst_hint}  ? help  q quit"),
+        Focus::Projects => format!("j/k move  tab panel  / filter  g running  N run  R retry  c cancel  v vars  r refresh  a add  A token/proxy{inst_hint}  ? help  q quit"),
         Focus::Branches => "j/k move  enter pin  u unpin  / filter  tab panel  r refresh  ? help  q quit".to_string(),
         Focus::Detail => "j/k jobs  C chain  enter logs  p play  R retry  c cancel  v vars  ? help  q quit".to_string(),
         Focus::MergeRequests => "j/k move  m scope  enter pipeline  o browser  x actions  ? help  q quit".to_string(),

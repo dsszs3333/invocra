@@ -138,11 +138,84 @@ pub(super) fn panel_block(title: &str, focused: bool) -> Block<'_> {
     }
 }
 
+pub(super) fn width(text: &str) -> u16 {
+    u16::try_from(ratatui::text::Span::raw(text).width()).unwrap_or(u16::MAX)
+}
+
+pub(super) fn fit(text: &str, room: u16) -> String {
+    if room == 0 { return String::new(); }
+    if width(text) <= room { return text.to_owned(); }
+    let mut result = String::new();
+    let mut left = room.saturating_sub(1);
+    for ch in text.chars() {
+        let n = width(ch.encode_utf8(&mut [0; 4]));
+        if n > left { break; }
+        result.push(ch);
+        left -= n;
+    }
+    result.push('…');
+    result
+}
+
+pub(super) fn status_width<'a>(statuses: impl Iterator<Item = &'a CiStatus>, limit: u16) -> u16 {
+    statuses.map(|s| {
+        let n = width(s.as_str());
+        if n.saturating_add(2) <= limit { n.saturating_add(2) } else if n <= limit { n } else { width(short_status(s)).min(limit) }
+    }).max().unwrap_or(6).max(6)
+}
+
+pub(super) fn status_text(status: &CiStatus, icon: &str, room: u16) -> String {
+    let full = status.as_str();
+    if width(full).saturating_add(2) <= room { return format!("{icon} {full}"); }
+    if width(full) <= room { return full.into(); }
+    fit(short_status(status), room)
+}
+
+fn short_status(status: &CiStatus) -> &str {
+    match status {
+        CiStatus::WaitingForResource => "wait res",
+        CiStatus::Preparing => "prep",
+        CiStatus::Scheduled => "sched",
+        CiStatus::Canceling => "cancel",
+        _ => status.as_str(),
+    }
+}
+
+/// Keep the name column flexible. Add optional columns in priority order.
+pub(super) fn columns(room: u16, required: &[u16], optional: &[u16], preferred: u16) -> (Vec<Constraint>, u16) {
+    let mut left = room;
+    let mut widths = Vec::new();
+    for &n in required {
+        if n == 0 {
+            widths.push(Constraint::Min(1));
+        } else {
+            widths.push(Constraint::Length(n));
+            left = left.saturating_sub(n + 1);
+        }
+    }
+    for &n in optional {
+        if left <= preferred + n { break; }
+        widths.push(Constraint::Length(n));
+        left -= n + 1;
+    }
+    (widths, left)
+}
+
 #[cfg(test)]
 mod tests {
     use gitlab::CiStatus;
 
     use super::{format_duration, format_timestamp, status_icon};
+
+    #[test]
+    fn fitting_uses_terminal_cells_and_hides_optional_columns_first() {
+        assert_eq!(super::fit("界面部署", 5), "界面…");
+        assert_eq!(super::fit("release", 0), "");
+        let (columns, name) = super::columns(34, &[9, 0], &[12, 8], 14);
+        assert_eq!((columns.len(), name), (2, 24));
+        let (columns, name) = super::columns(46, &[9, 0], &[12, 8], 14);
+        assert_eq!((columns.len(), name), (4, 14));
+    }
 
     #[test]
     fn formats_iso_timestamp_into_compact_date_and_time() {
